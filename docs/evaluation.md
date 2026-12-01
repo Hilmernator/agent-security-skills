@@ -68,6 +68,8 @@ Every flaw has an executable proof, and the keys are private. Each run is blind,
 
 ## local-security-review 0.5.0 against 0.13.1, three runs each, 2026-11-26 to 2026-12-01
 
+Measured on commit 48bc050. The fixes listed first under 0.5.0 in the changelog came after the series (a proof lock, lockfile lines, render and noise fixes) and are covered by tests, not by this measurement.
+
 **Setup.** The same applications A and B, plus C: a Go service of about 194,000 lines with 21 planted flaws.
 - Every run was blind, on Opus 5.5, with the rules that do not count false alarms against the result.
 - Copies built so they give nothing away about where they were changed.
