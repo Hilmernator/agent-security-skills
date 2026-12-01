@@ -66,6 +66,31 @@ Every flaw has an executable proof, and the keys are private. Each run is blind,
 - **The run's rules held them back, not the skill.** One run of B used the last version with a single rule changed: instead of "false alarms count against the result", it said to report every flaw an attacker could use, defaults included, since the owner decides what is intended. It found 11 of 20 flaws (55 %), against 2 to 6 for every earlier run on B, and 4 of the 6 request-forgery flaws, where earlier runs found at most one. It reported 65 findings, so its precision against the key fell to 20 %; that is a lower bound, for the reason above. It took 22 minutes and cost $32.
 - **What follows for using the skill:** how much of request forgery and off-by-default protections reaches the report depends on what the reviewer is told about false alarms. Asking for everything an attacker could use, with the owner deciding what is intended, is what brought them out.
 
+## local-security-review 0.5.0 against 0.13.1, three runs each, 2026-11-26 to 2026-12-01
+
+**Setup.** The same applications A and B, plus C: a Go service of about 194,000 lines with 21 planted flaws.
+- Every run was blind, on Opus 5.5, with the rules that do not count false alarms against the result.
+- Copies built so they give nothing away about where they were changed.
+- Every run's tool calls checked afterwards for reads outside its folder.
+- Two runs were replaced by rules written before the series: one read a configuration file of the test setup, one ran on a host that refused its subagents.
+
+| | 0.5.0 | 0.13.1 | Difference |
+| --- | --- | --- | --- |
+| A (35 flaws) | 23, 23, 24 (mean 67 %) | 20, 15, 23 (mean 55 %) | +11 points, 95 % interval +2 to +21: **separated** |
+| B (20 flaws) | 12, 13, 13 (63 %) | 13, 9, 12 (57 %) | +7 points, −10 to +23: within the noise (one 0.13.1 run was disturbed; without it, level) |
+| C (21 flaws) | 13 (62 %) | 7 (33 %) | one run each, not called a difference |
+| Cost per run | mean $61 | mean $60 | the same |
+
+- **A:** 0.5.0 finds more, and it is the first separated difference between two versions in these measurements. Four flaws were found only by 0.5.0: a stored XSS, no request-size limit, another user's ratings, and an LDAP bind with an empty password. None were found only by 0.13.1.
+- **B:** the two are level. Both found far more than the earlier runs whose rules counted false alarms against them (2 to 6 of 20).
+- **Precision:** 0.5.0 reports more findings and proves many of them (15 to 47 per run where reported), so its precision against a key of planted flaws is lower (A: 43 to 67 % against 60 to 82 %). Both are lower bounds.
+- **Friction fixed after the series:**
+  - parallel proofs could overwrite each other,
+  - dependency findings had no lockfile line,
+  - two needless refusals when rendering the review,
+  - object-injection noise from documentation and vendored code,
+  - long subagent answers that could be lost.
+
 ## Runtime testing on the arena, 2026-11-18
 
 Two series on the same day. The first ran before the runner changes and on a model that was not recorded, two runs per setup and no twin. The second ran the version in this repository at 0.3.0: three runs per setup on the original and one on the fixed twin, all eight on Opus 5.5 with the same rules, so its numbers can be compared with each other and not with the first series.
