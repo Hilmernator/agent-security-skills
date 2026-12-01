@@ -2,6 +2,10 @@
 
 What changed in each version, newest first, and what an existing installation must do about it.
 
+## Unreleased
+
+- local-security-review: `prove.py` takes a lock around `proofs.json`, so proofs run in parallel are no longer lost, and each record says whether it `proven`. SCA findings carry the lockfile or `go.mod` line that pins the package. `render_review.py` accepts a dismissal without a recommendation and an ID listed twice in one entry. ESLint's object-injection hits in docs, vendored, minified, end-to-end and story files are counted under `coverage.filtered` like test files. The range note says plainly when a version is probably not affected. Subagents hand their leads over in a file in the report folder, since a long answer can be cut off.
+
 ## 0.5.0
 
 local-security-review finds what it can at a fixed cost and hands what it cannot decide to the owner: a list of places to walk one by one (`sinks.py`), hunting subagents on the reviewer's own model, a gate that a walked place with no check has a finding or a named guard, and owner decisions instead of dropped findings. Measured on two applications of about 85,000 and 190,000 lines (`docs/evaluation.md`). **An existing installation:** run `security.py --setup` once; it rebuilds the scanner toolchain on Python 3.14 so Bandit parses current syntax.

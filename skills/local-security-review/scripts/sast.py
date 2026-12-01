@@ -83,7 +83,14 @@ TEST_NOISE = {"B101", "security/detect-object-injection"}
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec|specs)/|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec)\.[cm]?[jt]sx?$")
 
 
+# ESLint's object-injection rule fires on nearly every `obj[key]`; in docs sites, vendored or minified code, end-to-end
+# suites and stories it buried one review under 3,258 hits. They are counted under coverage.filtered, never dropped silently.
+NOT_PRODUCT = re.compile(r"(^|/)(docs?|vendor|third_party|e2e|cypress|playwright|fixtures|__mocks__|storybook)/|\.min\.js$|\.stories\.[cm]?[jt]sx?$")
+
+
 def is_test_noise(rule, path):
+    if rule == "security/detect-object-injection" and NOT_PRODUCT.search(path):
+        return True
     return rule in TEST_NOISE and bool(TEST_PATH.search(path))
 
 
@@ -120,7 +127,8 @@ def project(engine, data, target):
                                  "metadata": {}})
     filtered = {}
     for f in [f for f in findings if is_test_noise(f["rule"], f["path"])]:
-        filtered[f"{f['rule']} in test files"] = filtered.get(f"{f['rule']} in test files", 0) + 1
+        label = f"{f['rule']} in test, docs, vendored or minified files"
+        filtered[label] = filtered.get(label, 0) + 1
         findings.remove(f)
     return findings, {"scanned_paths": scanned, "scanned_files": len(scanned),
                       "errors": errors, "scanner_errors": len(errors), "filtered": filtered}

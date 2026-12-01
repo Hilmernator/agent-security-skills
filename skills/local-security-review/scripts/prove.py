@@ -10,6 +10,7 @@ render_review.py reads proofs.json beside the report and gives `confirmed` only 
 """
 import argparse
 import datetime
+import fcntl
 import json
 from pathlib import Path
 import shutil
@@ -83,10 +84,14 @@ def main(argv=None):
     isolation = f"same copy; reset: {args.reset.strip()}" if args.same_copy else "fresh copy of the prepared copy for each attempt"
     record = {"test": args.test, "command": command, "expect": args.expect, "runs": runs, "isolation": isolation,
               "date": datetime.date.today().isoformat(), "source": test.read_text(errors="replace")}
+    record["proven"] = proven(record)  # for a reader; render_review recomputes it from the runs
     path = args.report.parent / "proofs.json"
-    proofs = json.loads(path.read_text()) if path.is_file() else {}
-    proofs[args.id] = record  # the latest attempt counts, so a stale success never outlives a failed rerun
-    write_private(path, json.dumps(proofs, indent=2) + "\n")
+    # Proofs run in parallel (one per finding); a lock makes each read-modify-write whole, so none is lost.
+    with open(args.report.parent / ".proofs.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        proofs = json.loads(path.read_text()) if path.is_file() else {}
+        proofs[args.id] = record  # the latest attempt counts, so a stale success never outlives a failed rerun
+        write_private(path, json.dumps(proofs, indent=2) + "\n")
     print(json.dumps({"id": args.id, "proven": proven(record), "runs": runs}))
     return 0 if proven(record) else 1
 

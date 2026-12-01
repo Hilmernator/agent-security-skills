@@ -50,13 +50,16 @@ class TestCodeNoise(unittest.TestCase):
             {"test_id": "B602", "filename": "/t/tests/test_a.py", "line_number": 5, "issue_severity": "HIGH", "issue_confidence": "HIGH"}]}
         findings, coverage = sast.project("bandit", bandit, Path("/t"))
         self.assertEqual(sorted((f["rule"], f["path"]) for f in findings), [("B101", "app.py"), ("B602", "tests/test_a.py")])
-        self.assertEqual(coverage["filtered"], {"B101 in test files": 1})
+        self.assertEqual(coverage["filtered"], {"B101 in test, docs, vendored or minified files": 1})
         eslint = [{"filePath": "/t/src/a.test.ts", "messages": [
             {"ruleId": "security/detect-object-injection", "line": 1, "severity": 1},
-            {"ruleId": "security/detect-eval-with-expression", "line": 2, "severity": 2}]}]
+            {"ruleId": "security/detect-eval-with-expression", "line": 2, "severity": 2}]},
+            {"filePath": "/t/docs/themes/site.min.js", "messages": [{"ruleId": "security/detect-object-injection", "line": 1, "severity": 1}]},
+            {"filePath": "/t/src/store.ts", "messages": [{"ruleId": "security/detect-object-injection", "line": 4, "severity": 1}]}]
         findings, coverage = sast.project("eslint", eslint, Path("/t"))
-        self.assertEqual([f["rule"] for f in findings], ["security/detect-eval-with-expression"])
-        self.assertEqual(coverage["filtered"], {"security/detect-object-injection in test files": 1})
+        self.assertEqual(sorted((f["rule"], f["path"]) for f in findings),
+                         [("security/detect-eval-with-expression", "src/a.test.ts"), ("security/detect-object-injection", "src/store.ts")])
+        self.assertEqual(coverage["filtered"], {"security/detect-object-injection in test, docs, vendored or minified files": 2})
 
 
 class IncompleteReason(unittest.TestCase):

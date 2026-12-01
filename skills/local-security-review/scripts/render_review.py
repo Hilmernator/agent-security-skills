@@ -61,7 +61,9 @@ def require_text(item, *keys):
 def validate_assessment(item):
     if item.get("disposition") not in DISPOSITIONS:
         raise ValueError("Invalid AI disposition")
-    require_text(item, "confidence", "assessed_severity", "evidence", "recommendation")
+    require_text(item, "confidence", "assessed_severity", "evidence")
+    if item["disposition"] != "false-positive":  # a dismissal has nothing to fix
+        require_text(item, "recommendation")
     if item["confidence"] not in CONFIDENCES or item["assessed_severity"] not in SEVERITIES:
         raise ValueError("Invalid confidence or assessed severity")
     refs = item.get("evidence_refs")
@@ -107,6 +109,7 @@ def expand(assessments):
         ids = item.get("ids") if "ids" in item else [item.get("id")]
         if not isinstance(ids, list) or not ids or ("ids" in item and "id" in item):
             raise ValueError("Use either id or a nonempty ids array")
+        ids = list(dict.fromkeys(ids))  # an ID listed twice in one entry is the same assessment, not a conflict
         for finding_id in ids:
             entry = {key: value for key, value in item.items() if key != "ids"}
             entry["id"] = finding_id
@@ -184,7 +187,7 @@ def group_issues(rows, groups):
                  "confidence": min((a["confidence"] for a in assessments), key=CONFIDENCES.index),
                  "evidence": group["evidence"] if group else first["evidence"],
                  "preconditions": group["preconditions"] if group else first.get("preconditions", "Not recorded"),
-                 "recommendation": group["recommendation"] if group else first["recommendation"],
+                 "recommendation": group["recommendation"] if group else first.get("recommendation", "None: dismissed"),
                  "verify": group.get("verify") if group else first.get("verify"),
                  "proof": "\n".join(sorted({a["proof"] for a in assessments if a.get("proof")})) or None,
                  "no_proof": "\n".join(sorted({a["no_proof"] for a in assessments if a.get("no_proof")})) or None,
@@ -242,7 +245,7 @@ def merge(report, assessments, groups=None, hunted=None, proofs=None):
             groups.append({"title": item.get("title") or f"{', '.join(names[:3])}{' …' if len(names) > 3 else ''}: {len(ids)} findings",
                            "finding_ids": ids, "root_cause": "One shared assessment covers every member",
                            "evidence": item["evidence"], "preconditions": item.get("preconditions") or "Not recorded",
-                           "recommendation": item["recommendation"], **({"verify": item["verify"]} if item.get("verify") else {})})
+                           "recommendation": item.get("recommendation") or "None: dismissed", **({"verify": item["verify"]} if item.get("verify") else {})})
     issues = group_issues(rows, groups)
     counts = dict(Counter(row["assessment"]["disposition"] for row in rows))
     return {"schema_version": 4, "scan": report, "counts": counts, "findings": rows, "issues": issues,
@@ -313,7 +316,7 @@ def markdown(review):
         cells = [f"{finding['id']} / {issue_ids[finding['id']]}", finding.get("engine", scan.get("tool", "unknown")), finding["rule"], location(finding),
                  finding["scanner_severity"],
                  f"{assessment['disposition']} / {row['tier']} / {assessment['assessed_severity']} / {assessment['confidence']}",
-                 evidence, assessment["recommendation"]]
+                 evidence, assessment.get("recommendation", "None: dismissed")]
         lines.append("| " + " | ".join(safe(cell) for cell in cells) + " |")
     lines += ["", "## Coverage", ""] + [f"- {safe(line)}" for line in coverage_lines(scan)]
     lines += ["", "Full engine metadata (versions, rules, scanned paths) is in review.json under `scan`.", ""]

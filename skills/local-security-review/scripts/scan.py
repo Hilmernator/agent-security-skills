@@ -188,6 +188,18 @@ def project(scanner, data):
                       "scanner_errors": len(data.get("errors", []))}
 
 
+def lock_line(text, name, version):
+    """The 1-based line of a lockfile or manifest that pins `name` at `version`, else 1 (the file as a whole)."""
+    if not text or not name:
+        return 1
+    lines = text.splitlines()
+    word = re.compile(r"(^|[\s\"'/@=(])" + re.escape(name) + r"($|[\s\"'@=:<>~^,;)\]]|==)")
+    for number, line in enumerate(lines, 1):
+        if word.search(line) and (not version or any(version in nearby for nearby in lines[number - 1:number + 4])):
+            return number
+    return next((number for number, line in enumerate(lines, 1) if word.search(line)), 1)
+
+
 def version_key(text):
     # ponytail: numeric parts only, pre-release tags ignored; enough to tell 4.6.4 from "<= 3.12.4", not a semver library.
     return tuple(int(part) for part in re.findall(r"\d+", str(text).split("-")[0])[:4])
@@ -211,8 +223,8 @@ def open_range_note(package, affected):
         if bound and version_key(version) and version_key(bound.group(2)) and (
                 version_key(version) > version_key(bound.group(2)) or
                 (bound.group(1) == "<" and version_key(version) == version_key(bound.group(2)))):
-            return (f"the advisory's range is open-ended, but its last known affected version is {last.strip()}; "
-                    f"{version} is above it: check the advisory before treating it as affected")
+            return (f"probably not affected: OSV matched {version} through a range with no end, but the advisory's own "
+                    f"last known affected version is {last.strip()} and {version} is newer; dismiss after reading the advisory")
     return None
 
 
@@ -427,8 +439,14 @@ def execute(args):
             report["findings"], report["coverage"] = project(args.scanner, data)
             if args.scanner in ("sca", "secrets"):
                 # OSV and Gitleaks report absolute paths; keep them repository-relative like SAST.
+                texts = {}
                 for item in report["findings"] + report["coverage"].get("sources", []):
                     location = Path(item["path"])
+                    if args.scanner == "sca" and "package" in item and item.get("line") is None:
+                        # OSV names the lockfile, not the line; the line that pins the package is where the fix goes.
+                        if location not in texts:
+                            texts[location] = location.read_text(errors="replace") if location.is_file() else ""
+                        item["line"] = lock_line(texts[location], item["package"].get("name"), item["package"].get("version"))
                     if location.is_absolute() and location.is_relative_to(scan_target):
                         item["path"] = str(location.relative_to(scan_target))
                 report["coverage"]["manifests_without_lockfiles"] = manifests_without_lockfiles(scan_target, env)

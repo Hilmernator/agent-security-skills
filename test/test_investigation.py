@@ -74,6 +74,15 @@ class RenderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review.merge(REPORT, [{**DISMISS, "confidence": "low"}, CORS, TRAVERSAL], [], HUNTED, PROOFS)
 
+    def test_a_dismissal_needs_no_recommendation_and_a_repeated_id_is_one_entry(self):
+        bare = {key: value for key, value in DISMISS.items() if key != "recommendation"}
+        bare["ids"] = bare["ids"] + bare["ids"][:1]
+        result = review.merge(REPORT, [bare, CORS, TRAVERSAL], [], HUNTED, PROOFS)
+        self.assertEqual(result["counts"]["false-positive"], 2)
+        review.markdown(result)
+        with self.assertRaises(ValueError):  # a flaw still needs its fix
+            review.merge(REPORT, [DISMISS, {k: v for k, v in CORS.items() if k != "recommendation"}, TRAVERSAL], [], HUNTED, PROOFS)
+
     def test_an_incomplete_scan_says_why(self):
         scan = {"status": "incomplete", "engines": [{"scanner": "sast", "status": "incomplete", "engines": [
             {"tool": "bandit", "status": "incomplete", "error": "10 of 812 Python files could not be parsed: app/a.py, app/b.py"},
@@ -170,6 +179,22 @@ class ProveTests(unittest.TestCase):
         self.assertEqual(json.loads((self.out / "proofs.json").read_text())["SAST-0003"]["isolation"],
                          "same copy; reset: the test removes state.flag in its teardown")
 
+    def test_parallel_proofs_all_land_in_proofs_json(self):
+        # Reviewers ran proofs in parallel and lost results to the read-modify-write of proofs.json.
+        report = json.loads((self.out / "report.json").read_text())
+        report["findings"] = [{**report["findings"][0], "id": f"SAST-{n:04}"} for n in range(1, 9)]
+        (self.out / "report.json").write_text(json.dumps(report))
+        self.test.write_text("import time\ntime.sleep(0.2)\nassert False, 'BOUNDARY role changed'\n")
+        runs = [subprocess.Popen([sys.executable, str(SCRIPTS / "prove.py"), str(self.out / "report.json"), f"SAST-{n:04}",
+                                  "--copy", str(self.copy), "--test", "tests/security/test_role_escalation.py",
+                                  "--expect", "BOUNDARY role changed", "--", sys.executable, "-I", str(self.test)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in range(1, 9)]
+        for run in runs:
+            run.communicate()
+        proofs = json.loads((self.out / "proofs.json").read_text())
+        self.assertEqual(sorted(proofs), [f"SAST-{n:04}" for n in range(1, 9)])
+        self.assertTrue(all(record["proven"] for record in proofs.values()))
+
     def test_the_command_can_start_in_a_subfolder_and_must_be_separate_words(self):
         (self.copy / "app").mkdir()
         self.test.write_text("import pathlib\nassert pathlib.Path.cwd().name != 'app', 'BOUNDARY role changed'\n")
@@ -227,9 +252,18 @@ class ScannerProjectionTests(unittest.TestCase):
             return scan.project("sca", {"results": [{"source": {"path": "package-lock.json"}, "packages": [{
                 "package": {"name": "nuxt", "version": version, "ecosystem": "npm"},
                 "vulnerabilities": [{"id": "GHSA-x", "affected": affected}]}]}]})[0][0]
-        self.assertIn("4.6.4 is above it", finding("4.6.4", "<= 3.12.4")["range_note"])
+        self.assertIn("probably not affected", finding("4.6.4", "<= 3.12.4")["range_note"])
         self.assertNotIn("range_note", finding("3.10.0", "<= 3.12.4"))
         self.assertNotIn("range_note", finding("4.6.4", "<= 3.12.4", ({"introduced": "3.0.0"}, {"fixed": "3.13.0"})))
+
+    def test_the_lockfile_line_that_pins_a_package_is_found(self):
+        poetry = '[[package]]\nname = "django"\nversion = "5.1.0"\n\n[[package]]\nname = "pillow"\nversion = "12.3.0"\n'
+        self.assertEqual(scan.lock_line(poetry, "pillow", "12.3.0"), 6)
+        gomod = "module x\n\nrequire (\n\tgithub.com/a/b v1.2.0\n\tgolang.org/x/net v0.30.0\n)\n"
+        self.assertEqual(scan.lock_line(gomod, "golang.org/x/net", "0.30.0"), 5)
+        npm = '{\n  "node_modules/nuxt": {\n    "version": "4.6.4"\n  }\n}\n'
+        self.assertEqual(scan.lock_line(npm, "nuxt", "4.6.4"), 2)
+        self.assertEqual(scan.lock_line("", "x", "1"), 1)
 
     def test_terraform_module_guard_only_flags_downloadable_modules(self):
         self.assertFalse(iac.remote_modules("ec2.tf", b'user_data = file("${path.module}/proxy.sh")\n'))
