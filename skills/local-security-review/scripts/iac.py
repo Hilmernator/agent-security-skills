@@ -24,7 +24,7 @@ MEMBER_LIMIT = 256 * 1024 * 1024
 FILE_LIMIT = 1024 * 1024
 TOTAL_LIMIT = 64 * 1024 * 1024
 REPORT_LIMIT = 32 * 1024 * 1024
-SCANNERS = "cloudformation,terraform,terraformplan-json,dockerfile,kubernetes"
+SCANNERS = "cloudformation,terraform,terraformplan-json,dockerfile,kubernetes,helm"
 EXCLUDED = {".git", "node_modules", ".venv", "venv", ".terraform", "__pycache__"}
 
 
@@ -117,6 +117,46 @@ def candidate(name):
             or path.name.lower() in ("dockerfile", "containerfile")
             or path.name.lower().startswith(("dockerfile.", "containerfile."))
             or path.name.lower().endswith((".dockerfile", ".containerfile")))
+
+
+def without_missing_dependencies(chart_yaml, chart_file, contents):
+    """Chart.yaml without the dependencies that are neither a folder nor a packaged .tgz under charts/.
+
+    Helm would download them; Trivy refuses the whole chart instead. Rendering without them checks every other
+    template; the caller names the ones left out as a coverage gap.
+    """
+    folder = str(Path(chart_file).parent)
+    prefix = "" if folder == "." else folder + "/"
+    vendored = set()
+    for name in contents:
+        rest = name[len(prefix + "charts/"):] if name.startswith(prefix + "charts/") else None
+        if rest:
+            first = rest.split("/", 1)[0]
+            vendored.add(re.sub(r"-v?[0-9][^/]*\.tgz$", "", first) if first.endswith(".tgz") else first)
+    lines = chart_yaml.decode(errors="replace").splitlines(keepends=True)
+    kept, dropped, index, in_dependencies = [], [], 0, False
+    while index < len(lines):
+        line = lines[index]
+        if re.match(r"^dependencies:\s*$", line):
+            in_dependencies = True
+        elif in_dependencies and re.match(r"^\S", line):
+            in_dependencies = False
+        item = re.match(r"^\s*-\s+name:\s*['\"]?([\w.-]+)", line) if in_dependencies else None
+        if not item:
+            kept.append(line)
+            index += 1
+            continue
+        block = [line]
+        index += 1
+        while index < len(lines) and not re.match(r"^\s*-\s+", lines[index]) and not re.match(r"^\S", lines[index]):
+            block.append(lines[index])
+            index += 1
+        alias = next((re.search(r"alias:\s*['\"]?([\w.-]+)", b).group(1) for b in block if re.search(r"^\s*alias:", b)), None)
+        if item.group(1) in vendored or (alias and alias in vendored):
+            kept.extend(block)
+        else:
+            dropped.append(item.group(1))
+    return "".join(kept).encode(), dropped
 
 
 def likely_iac(name):
@@ -249,9 +289,31 @@ def run(target, names, excluded, temporary, env, timeout, changed=None, paths=()
                 raise ValueError("IaC input exceeds 64 MiB")
             if re.search(rb"(?i)(?:trivy|tfsec):ignore", data):
                 gaps.append(f"Inline IaC suppression present: {name}; coverage is incomplete")
-            if Path(name).name in ("Chart.yaml", "Chart.yml"):
-                gaps.append(f"Helm rendering is not enabled: {name}; supply rendered Kubernetes manifests")
             contents[name] = data
+        # Helm: Trivy renders a chart from its whole folder (templates, helpers, values, vendored subcharts), so the
+        # folder goes in as it is and its templates are not also read as raw Kubernetes YAML.
+        charts = sorted({str(Path(name).parent) for name in names if Path(name).name in ("Chart.yaml", "Chart.yml")
+                         and not any(part in EXCLUDED for part in Path(name).parts)})
+        for chart in charts:
+            prefix = "" if chart == "." else chart + "/"
+            for name in names:
+                if not name.startswith(prefix) or any(part in EXCLUDED for part in Path(name).parts):
+                    continue
+                path = target / name
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > FILE_LIMIT:
+                    continue
+                total += path.stat().st_size
+                if total > TOTAL_LIMIT:
+                    raise ValueError("IaC input exceeds 64 MiB")
+                contents[name] = path.read_bytes()
+            chart_file = next(f"{prefix}{n}" for n in ("Chart.yaml", "Chart.yml") if f"{prefix}{n}" in contents)
+            staged, dropped = without_missing_dependencies(contents[chart_file], chart_file, contents)
+            contents[chart_file] = staged
+            contents.pop(prefix + "Chart.lock", None)
+            coverage.setdefault("notes", []).append(f"Helm chart {chart} rendered by Trivy with its default values")
+            if dropped:
+                gaps.append(f"Helm chart {chart}: dependencies not vendored were left out of the render "
+                            f"({', '.join(dropped)}); their templates were not checked")
         terraform = {name for name in contents if name.endswith((".tf", ".tf.json", ".tofu", ".tofu.json"))}
         # ponytail: regex over HCL, not a parser. Local "./" sources need no download; any other
         # source could make Trivy fetch, so that Terraform set is skipped. Use a native
@@ -314,10 +376,11 @@ def run(target, names, excluded, temporary, env, timeout, changed=None, paths=()
         if coverage["check_counts"]["exceptions"]:
             gaps.append("IaC checks were suppressed or excepted")
         coverage["unclassified_or_unevaluated_paths"] = sorted(set(contents) - set(coverage["evaluated_paths"]))
-        expected = {name for name in contents if Path(name).suffix in (".tf", ".tofu", ".template")
+        in_chart = tuple("" if c == "." else c + "/" for c in charts)
+        expected = {name for name in contents if not (in_chart and name.startswith(in_chart)) and (Path(name).suffix in (".tf", ".tofu", ".template")
                     or "dockerfile" in Path(name).name.lower() or "containerfile" in Path(name).name.lower()
                     or name.endswith((".tf.json", ".tofu.json", ".template.json"))
-                    or b"AWS::" in contents[name] or b"apiVersion" in contents[name] or b"resource_changes" in contents[name]}
+                    or b"AWS::" in contents[name] or b"apiVersion" in contents[name] or b"resource_changes" in contents[name])}
         coverage["missing_expected_paths"] = sorted(expected - set(coverage["evaluated_paths"]))
         if coverage["missing_expected_paths"]:
             gaps.append("Expected IaC files have no evaluation evidence")

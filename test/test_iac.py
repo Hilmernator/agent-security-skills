@@ -188,6 +188,29 @@ class RealIacTests(unittest.TestCase):
         report = iac.run(self.target, ["Dockerfile"], [], safe, os.environ, 30)
         self.assertEqual(report["status"], "no-findings", report)
 
+    def test_real_helm_chart_is_rendered_and_a_missing_dependency_is_a_gap(self):
+        # Trivy refused a whole chart when one dependency was not vendored; the rest is now rendered and checked.
+        files = {
+            "deploy/app/Chart.yaml": "apiVersion: v2\nname: app\nversion: 0.1.0\ndependencies:\n  - name: sub\n    version: 0.1.0\n"
+                                     "  - name: remote\n    version: 1.0.0\n    repository: https://charts.example.invalid\n",
+            "deploy/app/values.yaml": "image: alpine:3.20\n",
+            "deploy/app/templates/_helpers.tpl": '{{- define "app.name" -}}app{{- end -}}\n',
+            "deploy/app/templates/pod.yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {{ include \"app.name\" . }}\nspec:\n"
+                                             "  hostNetwork: true\n  containers:\n    - name: c\n      image: {{ .Values.image }}\n"
+                                             "      securityContext:\n        privileged: true\n",
+            "deploy/app/charts/sub/Chart.yaml": "apiVersion: v2\nname: sub\nversion: 0.1.0\n",
+        }
+        for name, text in files.items():
+            (self.target / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / name).write_text(text)
+        report = self.run_scan(sorted(files))
+        self.assertIn("helm", {f["metadata"]["iac_type"] for f in report["findings"]}, report)
+        gaps = " ".join(report["coverage"]["gaps"])
+        self.assertIn("remote", gaps)
+        self.assertNotIn("sub)", gaps)
+        self.assertEqual(report["coverage"]["missing_expected_paths"], [])
+        self.assertNotIn("charts.example.invalid", json.dumps(report["findings"]))
+
     def test_real_parse_error_and_ignored_cdk_template(self):
         (self.target / "main.tf").write_text('resource "bad" { INVALID ???')
         report = self.run_scan(["main.tf"])

@@ -2,6 +2,10 @@
 
 What changed in each version, newest first, and what an existing installation must do about it.
 
+## Unreleased
+
+- local-security-review: Helm charts are scanned. Trivy renders each chart from its whole folder with its default values; a dependency that is neither a folder nor a packaged chart under `charts/` is left out of the render and named as a coverage gap, where before Trivy skipped the whole chart and the scan said only that Helm rendering was not enabled.
+
 ## 0.5.0
 
 local-security-review finds what it can at a fixed cost and hands what it cannot decide to the owner: a list of places to walk one by one (`sinks.py`), hunting subagents on the reviewer's own model, a gate that a walked place with no check has a finding or a named guard, and owner decisions instead of dropped findings. Measured on two applications of about 85,000 and 190,000 lines. **An existing installation:** run `security.py --setup` once; it rebuilds the scanner toolchain on Python 3.14 so Bandit parses current syntax.
