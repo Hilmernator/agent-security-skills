@@ -208,7 +208,10 @@ def merge(report, assessments, groups=None, hunted=None, proofs=None):
     for item in expanded:
         if item["id"] not in id_set or item["id"] in by_id:
             raise ValueError(f"Unknown or duplicate assessment ID: {str(item['id'])[:40]}")
-        validate_assessment(item)
+        try:
+            validate_assessment(item)
+        except ValueError as error:  # with dozens of assessments, the message alone did not say which one
+            raise ValueError(f"{item['id']}: {error}") from None
         by_id[item["id"]] = item
     if proofs is not None and not isinstance(proofs, dict):
         raise ValueError("Proofs must be an object keyed by finding ID")
