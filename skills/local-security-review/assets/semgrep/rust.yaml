@@ -141,3 +141,18 @@ rules:
       - pattern: $M.next_field().await.expect(...)
       - pattern: $F.bytes().await.unwrap()
       - pattern: $F.text().await.unwrap()
+
+  - id: rasmus.rust.unwrap-on-to-str
+    languages: [rust]
+    severity: INFO
+    message: >-
+      A value is converted with to_str() and unwrapped. A header value from a client or a
+      remote server, or a file name, that is not visible ASCII or valid UTF-8 makes this
+      panic; under `panic = "abort"` one such value stops the whole process.
+    metadata:
+      cwe: ["CWE-248: Uncaught Exception"]
+      category: security
+      confidence: LOW
+    pattern-either:
+      - pattern: $V.to_str().unwrap()
+      - pattern: $V.to_str().expect(...)

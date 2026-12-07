@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-security-review, for Rust and for services that take a language or command set: a bundled Semgrep rule flags `to_str()` unwrapped (a header value or file name that is not ASCII or UTF-8 panics, and under `panic = "abort"` stops the process). `sinks.py` lists Rust places it missed (WebSocket upgrades and bodies read without a limit, `ServeDir`/`NamedFile`, tar and other decoders) and a new kind, `elevated`: places where the code raises its own authority or turns permission checks off. The hunt asks for every other door to an action whose check it has found (scripting bridges, exports, changefeeds, a second protocol, bulk variants), for errors that name what the caller may not read, for each statement of a query language or command set as an entrypoint, and for IPv6 transition forms and ports in allow and deny lists. Not yet measured blind.
 - local-security-review: Helm charts are scanned. Trivy renders each chart from its whole folder with its default values; a dependency that is neither a folder nor a packaged chart under `charts/` is left out of the render and named as a coverage gap, where before Trivy skipped the whole chart and the scan said only that Helm rendering was not enabled.
 
 ## 0.5.0

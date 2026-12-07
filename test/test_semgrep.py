@@ -149,6 +149,7 @@ async fn read(Path((alias, path)): Path<(String, String)>, pool: PgPool, cmd: St
     let cors = CorsLayer::new().allow_origin(Any);
     let r = Response::builder().header(header::CONTENT_DISPOSITION, format!("attachment; filename={}", path));
     let field = multipart.next_field().await.unwrap();
+    for (name, value) in response.headers() { out.push(value.to_str().expect("valid header value")); }
 }
 """
 RUST_GOOD = """
@@ -158,6 +159,8 @@ async fn safe(pool: PgPool, name: String) {
     std::fs::read(PathBuf::from("uploads").join("fixed.txt")).unwrap();
     let cors = CorsLayer::new().allow_origin("https://example.com".parse::<HeaderValue>().unwrap());
     let value: Config = serde_json::from_str(TEXT).unwrap();
+    for (name, value) in response.headers() { out.push(String::from_utf8_lossy(value.as_bytes())); }
+    let shown = value.to_str().unwrap_or_default();
 }
 """
 
@@ -180,7 +183,8 @@ class BundledRustRuleTests(unittest.TestCase):
         self.assertEqual({rule for path, rule in hits if path == "good.rs"}, set())
         self.assertEqual({rule for path, rule in hits if path == "bad.rs"}, {
             "path-join-to-filesystem", "sql-built-with-format", "command-non-literal-program",
-            "jwt-validation-disabled", "cors-any-origin", "content-disposition-from-input", "unwrap-on-request-input"})
+            "jwt-validation-disabled", "cors-any-origin", "content-disposition-from-input", "unwrap-on-request-input",
+            "unwrap-on-to-str"})
 
 
 if __name__ == "__main__":
