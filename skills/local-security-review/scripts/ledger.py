@@ -10,6 +10,9 @@ verdict never stands in for a missing one. local-security-review and local-dast 
   ledger.py record <repo> <report.json> --assessments <file>   output of dast.py and the agent's verdicts
   ledger.py decide <repo> <fingerprint> --status <status> --note <why>   the user's own decision
 """
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import collections
 import csv
@@ -17,9 +20,7 @@ import datetime
 import hashlib
 import json
 import re
-import os
 import subprocess
-import sys
 from pathlib import Path
 
 FIELDS = ["fingerprint", "skill", "rule", "path", "status", "basis", "sha", "first_seen", "last_seen", "note"]

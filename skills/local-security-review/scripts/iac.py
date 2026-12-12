@@ -383,7 +383,10 @@ def run(target, names, excluded, temporary, env, timeout, changed=None, paths=()
                     or b"AWS::" in contents[name] or b"apiVersion" in contents[name] or b"resource_changes" in contents[name])}
         coverage["missing_expected_paths"] = sorted(expected - set(coverage["evaluated_paths"]))
         if coverage["missing_expected_paths"]:
-            gaps.append("Expected IaC files have no evaluation evidence")
+            missing = coverage["missing_expected_paths"]
+            gaps.append("Expected IaC files have no evaluation evidence: " + ", ".join(missing[:5])
+                        + (f" and {len(missing) - 5} more (coverage.missing_expected_paths)" if len(missing) > 5 else "")
+                        + f"; {len(coverage['evaluated_paths'])} other files were evaluated (coverage.evaluated_paths)")
         if not coverage["evaluated_paths"] and not gaps:
             report.update(status="not-applicable", reason="No supported IaC recognized; unclassified JSON/YAML paths remain listed")
             return report

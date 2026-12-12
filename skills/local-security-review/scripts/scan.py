@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Run one installed scanner and retain only review metadata, never raw output."""
 
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import hashlib
 from datetime import datetime, timezone
 import json
-import os
 import re
 from pathlib import Path
 import shutil

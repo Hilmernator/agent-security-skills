@@ -46,7 +46,8 @@ believe it, but no proof ran. `scanner`: a signal not yet judged (`needs-review`
 4. **Run it with** `python3 scripts/prove.py <report.json> <ID> --copy <copy> --test <path in copy> --expect "<marker>" -- <test command>`.
    It runs the command twice and records the outcome and the test's source in
    `proofs.json` beside the report. Only two failing runs that both print the marker
-   count; it refuses a copy that overlaps the repository. Then set `confirmed`;
+   count; it refuses a copy that overlaps the repository. When several scanner IDs
+   are one flaw, give them together as `ID,ID,...`: the test runs once for all. Then set `confirmed`;
    `render_review.py` refuses `confirmed` without such a proof, and refuses a proven
    finding that you call anything else.
 5. **Classes with no executable oracle** (a weak cipher choice, a missing header or

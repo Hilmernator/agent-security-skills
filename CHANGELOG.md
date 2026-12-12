@@ -4,6 +4,9 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-security-review: the scripts start under `python3 -I` (isolated mode left their own folder off the import path, so `_python` and the sibling modules were not found), and the hand-over to a newer interpreter keeps `-I`. `local-dast` carries the same `_python.py` and `ledger.py`.
+- local-security-review: a coverage gap recorded for many files is one line with a count and three example paths, in the scan's summary and in the report; before, thousands of unreadable archives made the one-line summary thousands of gaps long. The IaC gap "Expected IaC files have no evaluation evidence" names the files and says how many others were evaluated.
+- local-security-review: `prove.py` takes several IDs of one group (`ID,ID,...`) and records the one pair of runs for each, and refuses a scanner ID that `report.json` does not hold. `candidates.py` says how many candidates of `report.json` it leaves out as duplicates.
 - local-security-review: Helm charts are scanned. Trivy renders each chart from its whole folder with its default values; a dependency that is neither a folder nor a packaged chart under `charts/` is left out of the render and named as a coverage gap, where before Trivy skipped the whole chart and the scan said only that Helm rendering was not enabled.
 
 ## 0.5.0

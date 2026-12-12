@@ -9,11 +9,13 @@ assertion, `judged` when the agent read the code but no proof ran, `scanner` whe
 still a signal nobody could judge (needs-review or unreviewed).
 """
 
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 from collections import Counter
 import html
 import json
-import os
 from pathlib import Path
 import tempfile
 
@@ -345,8 +347,15 @@ def coverage_lines(scan):
                 line += "; no lockfile for " + ", ".join(coverage["manifests_without_lockfiles"])
             if child.get("database_refresh", {}).get("status") not in (None, "succeeded", "not-needed"):
                 line += f"; advisory refresh {child['database_refresh']['status']}"
-            gaps = coverage.get("gaps") or child.get("coverage_gaps") or []
-            line += "".join(f"; gap: {gap if isinstance(gap, str) else gap.get('reason', gap)}" for gap in gaps)
+            reasons = {}  # reason -> the paths it was recorded for; thousands of files share a few reasons
+            for gap in coverage.get("gaps") or child.get("coverage_gaps") or []:
+                reason, path = (gap, None) if isinstance(gap, str) else (gap.get("reason", gap), gap.get("path"))
+                reasons.setdefault(str(reason), []).append(path)
+            for reason, paths in reasons.items():
+                named = [path for path in paths if path]
+                where = (f" ({len(paths)} files: {', '.join(named[:3])}, ...)" if len(named) > 3
+                         else f" ({', '.join(named)})" if named else f" ({len(paths)} times)" if len(paths) > 1 else "")
+                line += f"; gap: {reason}{where}"
             lines.append(line)
     for gap in scan.get("coverage", {}).get("gaps", []):
         lines.append(f"gap: {gap}")

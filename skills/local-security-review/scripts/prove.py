@@ -8,6 +8,9 @@ render_review.py reads proofs.json beside the report and gives `confirmed` only 
 
   prove.py <report.json> <ID> --copy <dir> --test <path in copy> --expect <marker> -- <command ...>
 """
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import datetime
 import fcntl
@@ -16,7 +19,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import sys
 
 from render_review import proven, write_private
 
@@ -28,7 +30,7 @@ def overlaps(a, b):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("report", type=Path)
-    parser.add_argument("id")
+    parser.add_argument("id", help="the finding the test proves; several IDs of one group as ID,ID,...")
     parser.add_argument("--copy", type=Path, required=True, help="temporary copy of the repository; the command runs here")
     parser.add_argument("--test", required=True, help="the proof test, relative to the copy")
     parser.add_argument("--expect", required=True, help="marker from the test's assertion message")
@@ -41,7 +43,13 @@ def main(argv=None):
     split = argv.index("--") if "--" in argv else len(argv)
     args, command = parser.parse_args(argv[:split]), argv[split + 1:]
     copy = args.copy.resolve()
-    target = Path(json.loads(args.report.read_text())["target"]).resolve()
+    report = json.loads(args.report.read_text())
+    target = Path(report["target"]).resolve()
+    ids = [part.strip() for part in args.id.split(",") if part.strip()]
+    # An AGENT- finding may be proven before agent_findings.json holds it; render_review.py checks those.
+    unknown = sorted({i for i in ids if not i.startswith("AGENT-")} - {f["id"] for f in report.get("findings", [])})
+    if not ids or unknown:
+        parser.error("no such finding in report.json: " + (", ".join(unknown) or "(no ID given)"))
     test = (copy / args.test).resolve()
     if not command:
         parser.error("give the test command after --")
@@ -90,9 +98,10 @@ def main(argv=None):
     with open(args.report.parent / ".proofs.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         proofs = json.loads(path.read_text()) if path.is_file() else {}
-        proofs[args.id] = record  # the latest attempt counts, so a stale success never outlives a failed rerun
+        for finding_id in ids:
+            proofs[finding_id] = record  # the latest attempt counts, so a stale success never outlives a failed rerun
         write_private(path, json.dumps(proofs, indent=2) + "\n")
-    print(json.dumps({"id": args.id, "proven": proven(record), "runs": runs}))
+    print(json.dumps({"id": ",".join(ids), "proven": proven(record), "runs": runs}))
     return 0 if proven(record) else 1
 
 

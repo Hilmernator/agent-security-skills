@@ -106,6 +106,26 @@ class IacTests(unittest.TestCase):
                 iac.extra_files(self.target, [name])
         self.assertEqual(self.run_scan([], changed={"a.py"}, paths=["."])["status"], "incomplete")
 
+    def test_the_gap_names_the_files_without_evaluation_evidence(self):
+        # A reviewer read "Expected IaC files have no evaluation evidence" as "the Terraform was not checked";
+        # the Terraform was, and the one file without evidence was an Azure template.
+        (self.target / "Dockerfile").write_text("FROM alpine:3.20\nUSER 1000\n")
+        (self.target / "main.tf").write_text('resource "aws_s3_bucket" "b" {}\n')
+        (self.target / "azuredeploy.json").write_text('{"resources": [{"apiVersion": "2023-01-01"}]}')
+        def fake(argv, **kwargs):
+            passed = [{"ID": "X-1", "Severity": "LOW", "Status": "PASS"}]
+            result = {"SchemaVersion": 2, "Results": [{"Target": "Dockerfile", "Type": "dockerfile", "Misconfigurations": passed},
+                                                      {"Target": "main.tf", "Type": "terraform", "Misconfigurations": passed}]}
+            Path(argv[argv.index("--output") + 1]).write_text(json.dumps(result))
+            return subprocess.CompletedProcess(argv, 0)
+        with patch.object(iac, "checked_executable", return_value="fake-trivy"), patch.object(iac.subprocess, "run", side_effect=fake):
+            report = self.run_scan(["Dockerfile", "main.tf", "azuredeploy.json"])
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["coverage"]["missing_expected_paths"], ["azuredeploy.json"])
+        gap = next(gap for gap in report["coverage"]["gaps"] if "no evaluation evidence" in gap)
+        self.assertIn("azuredeploy.json", gap)
+        self.assertIn("2 other files were evaluated", gap)
+
     def test_fake_process_partial_findings_errors_suppression_and_env(self):
         (self.target / "Dockerfile").write_text("FROM alpine\n# trivy:ignore:DS-0002\nUSER root\n")
         (self.target / "trivy.yaml").write_text("must not load")
