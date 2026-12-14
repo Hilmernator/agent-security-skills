@@ -10,7 +10,9 @@
   probe.py jwt <origin> --path P --as ... --out DIR   forged and altered JWTs against one protected request
 
 The origin is http://127.0.0.1:PORT. `--as NAME HEADER DAST_VARIABLE` sends a header as an identity (repeatable;
-for `schema`, two or more identities make Schemathesis replay each one's reads as the others). Each command prints a
+for `schema`, two or more identities make Schemathesis replay each one's reads as the others). `--sign-in NAME PATH
+DAST_VARIABLE` signs in with a form instead (the page first, then the form held in the variable, with the token of
+`--csrf-field` added) and probes with the cookies it was given: pages behind a cookie session get the same probes. Each command prints a
 summary without bodies; raw output stays in <run>/private/.
 """
 import _python
@@ -30,8 +32,9 @@ import sys  # noqa: E402
 import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 from urllib.error import HTTPError, URLError  # noqa: E402
-from urllib.parse import urlsplit  # noqa: E402
-from urllib.request import HTTPRedirectHandler, Request, build_opener  # noqa: E402
+from http.cookiejar import CookieJar  # noqa: E402
+from urllib.parse import urlencode, urlsplit  # noqa: E402
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener  # noqa: E402
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 HEADER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
@@ -80,6 +83,56 @@ def identities(given):
     return out
 
 
+def hidden_value(page, field):
+    """The value of a form field named `field` in an HTML page (a CSRF token), or None."""
+    for tag in re.findall(r"<input\b[^>]*>", page, re.I):
+        if re.search(r"""\bname\s*=\s*["']?""" + re.escape(field) + r"""["'\s/>]""", tag + " ", re.I):
+            value = re.search(r"""\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", tag, re.I)
+            return next((group for group in value.groups() if group is not None), "") if value else ""
+    return None
+
+
+def sign_in(origin, name, path, variable, csrf_field=None):
+    """(name, "Cookie", cookies) from signing in with a form, as a browser does: the page first (its cookies and, with
+    csrf_field, its token), then the form from a DAST_ variable. Nothing of the answer or the form is printed."""
+    if not NAME.match(name) or not variable.startswith("DAST_"):
+        raise ValueError("--sign-in takes a short lowercase name, the sign-in path and a DAST_ variable")
+    form = os.environ.get(variable)
+    if not form or "\n" in form or "\r" in form or "=" not in form:
+        raise ValueError(f"{variable} is not set to the sign-in form, one line, name=value&name=value")
+    request_path(path, form, "POST")
+    jar = CookieJar()
+    opener = build_opener(HTTPCookieProcessor(jar), NoRedirect)
+    try:
+        with opener.open(Request(origin + path), timeout=10) as answer:
+            page = answer.read(2_000_000).decode("utf-8", "replace")
+    except HTTPError as error:
+        page = error.read(2_000_000).decode("utf-8", "replace")
+    except (URLError, OSError):
+        raise ValueError(f"the sign-in page {path} did not answer")
+    if csrf_field:
+        token = hidden_value(page, csrf_field)
+        if token is None:
+            raise ValueError(f"the sign-in page has no form field named {csrf_field}")
+        form += "&" + urlencode({csrf_field: token})
+    before = {(cookie.name, cookie.value) for cookie in jar}
+    request = Request(origin + path, data=form.encode(), method="POST", headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with opener.open(request, timeout=10) as answer:
+            status = answer.status
+    except HTTPError as error:
+        status = error.code
+    except (URLError, OSError):
+        raise ValueError(f"the sign-in at {path} did not answer")
+    cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar)
+    if not cookies:
+        raise ValueError(f"the sign-in at {path} answered {status} and set no cookie")
+    # Which cookies the sign-in itself set or changed: none, with a status that shows the form again, is a failed sign-in;
+    # none after a redirect may also be an app that keeps the session id it had before (session fixation).
+    changed = sorted({cookie.name for cookie in jar if (cookie.name, cookie.value) not in before})
+    return (name, "Cookie", cookies), {"name": name, "status": status, "cookies": sorted(cookie.name for cookie in jar), "set_by_sign_in": changed}
+
+
 def tool(name):
     path = shutil.which(name)
     if not path:
@@ -109,7 +162,7 @@ def request_path(path, data, method):
         raise ValueError("--data is one line of at most 8192 characters")
 
 
-def sql(origin, private, who, seconds, writes, path, data, method):
+def sql(origin, private, who, seconds, writes, path, data, method, csrf=None, csrf_page=None):
     output = private / "sqlmap"
     # Risk 1 leaves out the payloads that may change data (OR-based, heavy queries); level 2 adds cookies and more tests.
     argv = [tool("sqlmap"), "-u", origin + path, "--batch", "--level", "2", "--risk", "1", "--threads", "2", "--timeout", "10",
@@ -118,6 +171,9 @@ def sql(origin, private, who, seconds, writes, path, data, method):
         argv += ["--data", data]
     for _, header, value in who[:1]:
         argv += ["-H", f"{header}: {value}"]
+    sent = set(re.findall(r"(?:^|[?&])([^=&]+)=", (path.partition("?")[2] + "&" + (data or ""))))
+    if csrf and csrf in sent:  # the request carries the token: sqlmap reads a fresh one from the page before each request
+        argv += ["--csrf-token", csrf] + (["--csrf-url", origin + csrf_page] if csrf_page else [])
     status = call(argv, private, seconds)
     # sqlmap's licence counts a program that runs sqlmap and parses its results as a derived work of sqlmap (GPL), so this
     # script does not read the log: it hands sqlmap's own log on as it is. Without --dump it names injection points and
@@ -318,6 +374,10 @@ def main():
     parser.add_argument("location", nargs="?", help="schema: the OpenAPI document, a file or a URL on the same origin")
     parser.add_argument("--out", required=True, help="the private folder the runs of dast.py use")
     parser.add_argument("--as", dest="who", nargs=3, action="append", metavar=("NAME", "HEADER", "DAST_VARIABLE"))
+    parser.add_argument("--sign-in", dest="sign_in", nargs=3, action="append", metavar=("NAME", "PATH", "DAST_VARIABLE"),
+                        help="sign in with the form in DAST_VARIABLE (name=value&...) at PATH and probe with its cookies")
+    parser.add_argument("--csrf-field", help="the form field that carries the CSRF token: read from the sign-in page; sql refreshes it")
+    parser.add_argument("--csrf-page", help="sql: the page whose form holds the token, when it is not the probed request's own page")
     parser.add_argument("--allow-writes", action="store_true", help="schema: send every method, not only GET")
     parser.add_argument("--seconds", type=int, help="time budget, 30 to 900 (default 300; nuclei 900)")
     parser.add_argument("--tags", help="nuclei: only templates with these tags")
@@ -359,13 +419,23 @@ def main():
         out = Path(args.out)
         if not out.is_dir():
             raise ValueError("--out must be an existing private folder")
+        if args.csrf_field and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]{0,63}", args.csrf_field):
+            raise ValueError("--csrf-field is a form field name")
+        if args.csrf_page:
+            request_path(args.csrf_page, None, "GET")
+        if args.sign_in and args.command in ("jwt", "schema"):
+            raise ValueError(f"{args.command} takes --as; --sign-in is for the cookie sessions of pages")
+        signed_in = [sign_in(origin, name, path, variable, args.csrf_field) for name, path, variable in args.sign_in or ()]
+        who = [identity for identity, _ in signed_in] + who
+        if len({name for name, _, _ in who}) != len(who):
+            raise ValueError("each --as and --sign-in needs a name of its own")
         directory = Path(tempfile.mkdtemp(prefix=f"local-dast-{args.command}-", dir=out))
         private = directory / "private"
         private.mkdir(mode=0o700)
         if args.command == "schema":
             status, found, extra = schema(origin, private, who, args.seconds, args.allow_writes, args.location)
         elif args.command == "sql":
-            (status, found), extra = sql(origin, private, who, args.seconds, args.allow_writes, one, args.data, args.method), {}
+            (status, found), extra = sql(origin, private, who, args.seconds, args.allow_writes, one, args.data, args.method, args.csrf_field, args.csrf_page), {}
         elif args.command == "xss":
             (status, found), extra = xss(origin, private, who, args.seconds, args.allow_writes, one, args.data, args.method, args.view), {}
         elif args.command == "browser":
@@ -380,7 +450,8 @@ def main():
     except ValueError as error:
         print(f"probe: {error}", file=sys.stderr)
         return 2
-    summary = {"tool": args.command, "run": str(directory), "status": status, "as": [name for name, _, _ in who], "found": found, **extra}
+    summary = {"tool": args.command, "run": str(directory), "status": status, "as": [name for name, _, _ in who],
+               **({"signed_in": [info for _, info in signed_in]} if signed_in else {}), "found": found, **extra}
     (directory / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
     return 0 if status in ("complete", "time-spent", "not-protected") else 2

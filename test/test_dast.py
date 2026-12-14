@@ -238,6 +238,24 @@ class Reflecting(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class Leaky(BaseHTTPRequestHandler):
+    """A tag API that returns its creator's whole user record, stored password hash included, beside a masked key and a sign-in token."""
+    HASH = "scrypt:32768:8:1$synthetic0salt00$" + "ab" * 64
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        record = {"id": 5, "name": "finance", "access_token": "synthetic-token-canary", "api_key": "********",
+                  "created_by": {"username": "alice", "password": self.HASH, "email": "alice@example.test"}}
+        body = json.dumps({"result": [record] if self.path == "/tags" else {"id": 5}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class DastTests(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, {"DAST_PEER_AUTH": "peer", "DAST_OWNER_AUTH": "owner"})
@@ -612,6 +630,22 @@ class DastTests(unittest.TestCase):
             with self.subTest(change=number), self.assertRaises(ValueError):
                 dast.validate_plan(bad, writes=True)
         dast.validate_plan(self.taking_plan(target, ["data", 0, "id"]), writes=True)
+
+    def test_a_stored_secret_in_any_answer_is_named_by_kind_and_field_and_never_shown(self):
+        _, target = self.server(Leaky)
+        plan = {"target": target, "cases": [{"id": "tags", "path": "/tags", "expect_status": [200]},
+                                            {"id": "tag", "path": "/tag", "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            directory, report = dast.run(plan)
+        self.addCleanup(lambda: shutil.rmtree(directory))
+        rows = {row["id"]: row for row in report["cases"]}
+        self.assertEqual(rows["tags"]["secret_shaped"], [{"kind": "password-hash"}, {"kind": "secret-named-field", "field": "result[].created_by.password"}])
+        self.assertNotIn("secret_shaped", rows["tag"])  # a masked key and a sign-in token are not stored secrets
+        review = (directory / "review.md").read_text()
+        self.assertIn("| tags | password-hash | — |", review)
+        self.assertNotIn("synthetic0salt", review + json.dumps(report))
+        self.assertEqual(dast.secret_shaped("$2b$12$" + "a" * 53 + " -----BEGIN RSA PRIVATE KEY----- AKIAABCDEFGHIJKLMNOP", None),
+                         [{"kind": "password-hash"}, {"kind": "private-key"}, {"kind": "cloud-access-key"}])
 
     def test_the_review_names_the_checks_that_failed(self):
         server, target = self.server()
@@ -1165,6 +1199,16 @@ class DastTests(unittest.TestCase):
             plan["cases"][0]["timeout"] = value
             with self.assertRaises(ValueError):
                 dast.validate_plan(plan)
+
+    def test_a_page_that_does_several_things_by_one_parameter_is_that_many_routes(self):
+        routes = [{"method": "GET", "path": "/reports.php"}, {"method": "GET", "path": "/reports.php?action=edit&id={id}"},
+                  {"method": "POST", "path": "/reports.php?action=save"}, {"method": "POST", "path": "/reports.php?action=delete"}]
+        cases = [("GET", "/reports.php?action=edit&id=7", "bob", "edit", True), ("GET", "/reports.php", "bob", "list", True),
+                 ("POST", "/reports.php?action=save&id=7&name=x", "bob", "save", True)]
+        result = coverage.coverage(routes, cases)
+        self.assertEqual(result["missing"], ["POST /reports.php?action=delete"])
+        self.assertEqual(result["not_a_route"], [])
+        self.assertEqual(coverage.coverage(routes[:1] + routes[2:], [("GET", "/reports.php?action=edit", "bob", "edit", True)])["covered"], 1)
 
     def test_coverage_names_the_routes_no_case_ran_against_and_the_objects_only_one_identity_asked_for(self):
         server, target = self.server()

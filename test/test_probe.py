@@ -14,6 +14,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
+import importlib.util
 
 PROBE = Path(__file__).resolve().parents[1] / "skills/local-dast/scripts/probe.py"
 SPEC = {"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {"/items/{id}": {"get": {
@@ -77,6 +79,8 @@ class Vulnerable(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
+        if url.path == "/account-search" and "sid=signed-in" in self.headers.get("Cookie", ""):
+            url = urlsplit("/search?" + url.query)
         q = parse_qs(url.query).get("q", [""])[0]
         if url.path == "/search":
             db = sqlite3.connect(":memory:")
@@ -87,6 +91,11 @@ class Vulnerable(BaseHTTPRequestHandler):
             except sqlite3.Error:
                 return self.answer(500, "error")
             return self.answer(200, "<ul>" + "".join(f"<li>{escape(r[0])}</li>" for r in rows) + "</ul>")
+        if url.path == "/login":  # a sign-in page: a cookie before sign-in and a CSRF token in the form
+            return self.answer(200, '<form method="post"><input type="hidden" name="csrf_token" value="tok-123"><input name="user"></form>',
+                               extra=[("Set-Cookie", "pre=1; Path=/")])
+        if url.path == "/account-search":  # the same query built from text, only for a signed-in session
+            return self.answer(302, "", extra=[("Location", "/login")])
         if url.path == "/echo":
             return self.answer(200, f"<html><body><p>You searched for {q}</p></body></html>")
         if url.path == "/page":
@@ -106,9 +115,31 @@ class Vulnerable(BaseHTTPRequestHandler):
         self.answer(404, "none")
 
 
+def _login(self):
+    length = int(self.headers.get("Content-Length", 0))
+    form = parse_qs(self.rfile.read(length).decode())
+    good = form.get("user") == ["bob"] and form.get("password") == ["synthetic-pw"] and form.get("csrf_token") == ["tok-123"] \
+        and "pre=1" in self.headers.get("Cookie", "")
+    self.answer(303 if good else 200, "" if good else "Login failed", extra=[("Location", "/"), ("Set-Cookie", "sid=signed-in; Path=/")] if good else ())
+
+
+Vulnerable.do_POST = lambda self: _login(self) if self.path == "/login" else self.answer(404, "none")
+
+
 def probe(*args, env=None):
     done = subprocess.run([sys.executable, str(PROBE), *args], capture_output=True, text=True, timeout=600, env={**os.environ, **(env or {})})
     return done.returncode, json.loads(done.stdout) if done.returncode != 2 or done.stdout.startswith("{") else done.stderr
+
+
+def probe_module():
+    spec = importlib.util.spec_from_file_location("probe_under_test", PROBE)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(PROBE.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(PROBE.parent))
+    return module
 
 
 class ProbeTest(unittest.TestCase):
@@ -190,6 +221,29 @@ class AttackProbeTest(unittest.TestCase):
         code, summary = probe("sql", self.origin, "--path", "/search?q=apple", "--out", self.out, "--seconds", "300")
         self.assertEqual(code, 0, summary)
         self.assertIn("Parameter: q (GET)", "".join(summary["found"]))
+
+    def test_a_form_sign_in_gives_the_probes_its_cookies_and_never_prints_them(self):
+        env = {"DAST_BOB_FORM": "user=bob&password=synthetic-pw"}
+        with unittest.mock.patch.dict(os.environ, env):
+            _, refused = probe_module().sign_in(self.origin, "bob", "/login", "DAST_BOB_FORM")  # no token: the form comes back
+            identity, info = probe_module().sign_in(self.origin, "bob", "/login", "DAST_BOB_FORM", "csrf_token")
+        self.assertEqual(refused, {"name": "bob", "status": 200, "cookies": ["pre"], "set_by_sign_in": []})
+        self.assertEqual(identity[:2], ("bob", "Cookie"))
+        self.assertIn("sid=signed-in", identity[2])
+        self.assertEqual(info, {"name": "bob", "status": 303, "cookies": ["pre", "sid"], "set_by_sign_in": ["sid"]})
+        with self.assertRaisesRegex(ValueError, "no form field named"):
+            with unittest.mock.patch.dict(os.environ, env):
+                probe_module().sign_in(self.origin, "bob", "/login", "DAST_BOB_FORM", "nonce")
+
+    @unittest.skipUnless(shutil.which("sqlmap"), "sqlmap not installed")
+    def test_sqlmap_reaches_a_query_behind_a_cookie_sign_in(self):
+        code, summary = probe("sql", self.origin, "--path", "/account-search?q=apple", "--sign-in", "bob", "/login", "DAST_BOB_FORM",
+                              "--csrf-field", "csrf_token", "--out", self.out, "--seconds", "300",
+                              env={"DAST_BOB_FORM": "user=bob&password=synthetic-pw"})
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["signed_in"], [{"name": "bob", "status": 303, "cookies": ["pre", "sid"], "set_by_sign_in": ["sid"]}])
+        self.assertIn("Parameter: q (GET)", "".join(summary["found"]))
+        self.assertNotIn("signed-in", json.dumps({key: value for key, value in summary.items() if key != "found"}))
 
     @unittest.skipUnless(shutil.which("dalfox"), "dalfox not installed")
     def test_dalfox_finds_the_reflected_parameter(self):

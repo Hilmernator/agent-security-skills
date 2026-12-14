@@ -65,6 +65,15 @@ REFUSED = {"host", "connection", "content-length", "transfer-encoding", "accept-
 # A canary is a run of these in an answer, 8 characters or more; the plan holds only its SHA-256.
 CANARY = re.compile(r"[A-Za-z0-9_-]{8,}")
 BODY_CHECKS = {"expect_text", "forbid_text", "expect_canary", "forbid_canary", "expect_json"}
+# Values that are a secret by their shape, wherever an answer holds them: a stored password hash, a private key, a cloud access key.
+# Every answer is checked, whatever the case asserts, because a leak often sits in a field nobody asked about.
+SECRET_SHAPES = (("password-hash", re.compile(r"\$2[abxy]\$\d\d\$[./A-Za-z0-9]{53}|\bscrypt:\d+:\d+:\d+\$|\bpbkdf2:sha(?:1|256|512):\d+\$"
+                                              r"|\bpbkdf2_sha(?:1|256)\$\d+\$|\$argon2(?:id|i|d)\$v=\d+\$|\$[56]\$(?:rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{43}")),
+                 ("private-key", re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----")),
+                 ("cloud-access-key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")))
+# A JSON field whose name says it holds a secret and whose value is not masked. Tokens a sign-in hands out are not among these names.
+SECRET_FIELD = re.compile(r"(?:^|[_-])(?:password|passwd|password_hash|hashed_password|secret|client_secret|secret_key|private_key|api_key|apikey)\Z", re.I)
+MASKED = re.compile(r"[*xX•.\-]*\Z")
 # A lowercase DNS name on port 443. The last label starts with a letter, so an IP address never matches.
 REMOTE = re.compile(r"https://(?=[a-z0-9.-]{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]\Z")
 
@@ -140,6 +149,28 @@ def holds(expected, actual):
 
 
 MAX_JSON_DEPTH = 512
+
+
+def secret_shaped(text, actual):
+    """[{kind, field?}] for secret-shaped values in one answer, at most 10; never the value itself."""
+    found = [{"kind": kind} for kind, shape in SECRET_SHAPES if shape.search(text)]
+    stack = [("", actual)]
+    while stack and len(found) < 20:
+        where, item = stack.pop()
+        if isinstance(item, dict):
+            for key, value in item.items():
+                name = f"{where}.{key}" if where else str(key)
+                if isinstance(value, str) and SECRET_FIELD.search(str(key)) and value and not MASKED.fullmatch(value):
+                    found.append({"kind": "secret-named-field", "field": re.sub(r"\.\d+(?=\.|\Z)", "[]", name)[:120]})
+                elif isinstance(value, (dict, list)):
+                    stack.append((name, value))
+        elif isinstance(item, list):
+            stack.extend((f"{where}.{index}", value) for index, value in enumerate(item[:200]))
+    unique = []
+    for row in found:
+        if row not in unique:
+            unique.append(row)
+    return unique[:10]
 
 
 def answer_json(headers, body):
@@ -690,6 +721,13 @@ def capture(plan, writes=False, remote=None, policy=None, tag=None):
                 # Equal status and equal body. A case that got no answer is not "the same" as anything.
                 checks["same"] = answers.get(case["same_as"]) == answers[case["id"]]
             text = body.decode("utf-8", "replace")
+            try:
+                parsed = answer_json(headers, body)
+            except (ValueError, RecursionError):
+                parsed = None
+            exposed = secret_shaped(text, parsed)
+            if exposed:  # kinds and field names only; the value stays in the private HAR
+                row["secret_shaped"] = exposed
             if "about" in case:
                 text = "\n".join(about(text, case["about"]))
             for field, check, wanted in (("expect_text", "text", True), ("forbid_text", "absent", False)):
@@ -952,6 +990,12 @@ def render(report, directory):
         failed = ", ".join(name + (f" ({', '.join(map(str, row[name + '_failed']))})" if row.get(name + "_failed") else "")
                            for name, ok in row.get("checks", {}).items() if not ok) or "—"
         lines.append(f"| {row['id']} | {row.get('method', 'GET')} | {row['state']} | {row.get('status', '—')} | {failed} | {row.get('gap', row.get('redirect', '—'))} |")
+    shaped = [row for row in report["cases"] if row.get("secret_shaped")]
+    if shaped:
+        lines += ["", "## Secret-shaped values in answers", "",
+                  "Each is a candidate until the answer is read: whose secret it is, and whether this identity may see it.", "",
+                  "| Case | Kind | Field |", "| --- | --- | --- |"]
+        lines += [f"| {row['id']} | {item['kind']} | {item.get('field', '—')} |" for row in shaped for item in row["secret_shaped"]]
     lines += ["", "| Candidate | ZAP rule | Severity | Instances | Observed cases |", "| --- | --- | --- | --- | --- |"]
     for finding in report["findings"]:
         cases = ", ".join(finding["observed_cases"]) or "unmapped"
@@ -1004,7 +1048,7 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
     reasons = ([f"zap: {zap['reason']}"] if zap["status"] != "complete" else []) + [f"case {row['id']}: {row['gap']}" for row in observations if "gap" in row] + [
         f"policy: {pair}" for pair in uncovered]
     incomplete = bool(reasons)
-    failed = bool(findings) or any(row["state"] == "assertion-failed" for row in observations)
+    failed = bool(findings) or any(row["state"] == "assertion-failed" or row.get("secret_shaped") for row in observations)
     scope = (["No crawler, browser execution or active vulnerability scan. The TLS certificate was verified; the TLS configuration was not assessed.",
               "The target is a deployed environment: every request had its real effect there, and nothing was isolated or reset."]
              if remote else
@@ -1100,9 +1144,11 @@ def main():
         try:
             result = asked.coverage(asked.read_routes(args.routes), list(asked.ran_cases(args.out)))
             left = {"of": result["routes"], **{name: len(result[name]) for name in ("missing", "one_identity", "never_worked", "not_a_route")}}
-        except (OSError, ValueError, KeyError, TypeError):
-            left = "unreadable: a nonempty list of {method, path}; see coverage.py"
-    print(json.dumps({"status": report["status"], "report": str(directory / "report.json"), "review": str(directory / "review.md"), "routes": left}))
+        except (OSError, ValueError, KeyError, TypeError) as error:  # the routes file is the agent's own, so its error may be shown
+            left = f"unreadable ({type(error).__name__}: {str(error)[:160]}): a nonempty list of {{method, path}}; see coverage.py"
+    shaped = [row["id"] for row in report["cases"] if row.get("secret_shaped")]
+    print(json.dumps({"status": report["status"], "report": str(directory / "report.json"), "review": str(directory / "review.md"), "routes": left,
+                      **({"secret_shaped": shaped} if shaped else {})}))
     return {"no-candidates": 0, "candidates": 1, "incomplete": 2}[report["status"]]
 
 

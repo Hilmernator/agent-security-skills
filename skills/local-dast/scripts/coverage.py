@@ -8,7 +8,11 @@ routes.json is the Routes list of step 3, one object per route the instance serv
   [{"method": "GET", "path": "/api/docs/{id}"},
    {"method": "POST", "path": "/api/docs.info", "object": true},
    {"method": "POST", "path": "/api/import", "why_not": "needs the billing service, which the disposable copy does not run"},
-   {"method": "GET", "path": "/api/me/{section}", "one_identity": "always the caller's own record; the segment is a tab name"}]
+   {"method": "GET", "path": "/api/me/{section}", "one_identity": "always the caller's own record; the segment is a tab name"},
+   {"method": "POST", "path": "/reports.php?action=save", "object": true}]
+
+A route whose path carries a query (`?action=save`) fits only the cases that send those values, in the query string or
+in a form body: a page that does several things by one parameter is that many routes.
 
 The out folder is the one given to `dast.py --out`; every run directory in it counts. A case counts for a route when it
 ran (it got an answer) and its method and path fit the route. Prints one JSON object:
@@ -39,6 +43,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from urllib.parse import parse_qsl, urlencode
 
 # The questions of step 4. Every one is asked of this app, or the plan says why the app gives it nothing to ask.
 QUESTIONS = {
@@ -74,11 +79,18 @@ QUESTIONS = {
 PARAMETER = re.compile(r"\{[^/]*\}|:[A-Za-z_][A-Za-z0-9_]*|<[^/]*>")
 
 
+def query_of(path):
+    """The literal name=value pairs of a path's query string; a {placeholder} value is left out."""
+    return {name: value for name, value in parse_qsl(path.partition("?")[2], keep_blank_values=True) if not PARAMETER.search(value)}
+
+
 def pattern(path):
-    """A route's path as a pattern, and how many of its segments are literal (the better fit when two routes match)."""
+    """A route's path as a pattern, the query pairs it requires, and how literal it is (the better fit when two routes match).
+    A route may name the query that selects what a page does (`/report.php?action=edit`): each action is then a route of its own."""
     parts = [part for part in path.split("?")[0].strip("/").split("/")]
     regex = "/".join((".+" if ":path" in part or part in ("*", "**") else "[^/]+") if PARAMETER.search(part) or "*" in part else re.escape(part) for part in parts)
-    return re.compile("/" + regex + "/?"), sum(not PARAMETER.search(part) and "*" not in part for part in parts)
+    query = query_of(path)
+    return re.compile("/" + regex + "/?"), query, sum(not PARAMETER.search(part) and "*" not in part for part in parts) + len(query)
 
 
 def identity(case):
@@ -97,7 +109,9 @@ def ran_cases(out):
             case = cases.get(row["id"])
             if case and "status" in row | ({"status": 0} if "answers" in row else {}) and "witness" not in case:
                 worked = row.get("state") == "pass" and 200 <= row.get("status", 0) < 400
-                yield case.get("method", "GET"), re.sub(r"\{[a-z][a-z0-9_]*\}", "x", case["path"].split("?")[0]), identity(case), case["id"], worked
+                path = re.sub(r"\{[a-z][a-z0-9_]*\}", "x", case["path"].split("?")[0])
+                query = {**query_of(case["path"]), **{key: str(value) for key, value in case.get("form", {}).items() if isinstance(value, (str, int))}}
+                yield case.get("method", "GET"), path + ("?" + urlencode(query) if query else ""), identity(case), case["id"], worked
 
 
 def named(route):
@@ -108,8 +122,10 @@ def named(route):
 def coverage(routes, cases):
     shaped = [(route, *pattern(route["path"])) for route in routes]
     seen, stray, works = {index: set() for index in range(len(routes))}, set(), set()
-    for method, path, who, label, worked in cases:
-        fits = [(literal, index) for index, (route, regex, literal) in enumerate(shaped) if route["method"].upper() == method and regex.fullmatch(path)]
+    for method, sent, who, label, worked in cases:
+        path, sent_query = sent.split("?")[0], dict(parse_qsl(sent.partition("?")[2], keep_blank_values=True))
+        fits = [(literal, index) for index, (route, regex, query, literal) in enumerate(shaped)
+                if route["method"].upper() == method and regex.fullmatch(path) and all(sent_query.get(name) == value for name, value in query.items())]
         if fits:
             seen[max(fits)[1]].add(who)
             if worked:
