@@ -62,7 +62,7 @@ def units(text):
 def table(root, paths, checks):
     rows = []
     for start in paths or ["."]:
-        for folder, dirs, files in os.walk(root / start):
+        for folder, dirs, files in os.walk((root / start).resolve()):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
             for name in sorted(files):
                 path = Path(folder, name)

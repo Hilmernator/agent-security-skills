@@ -80,6 +80,14 @@ class CheckTable(unittest.TestCase):
         self.assertIn("a/x.py:1", out)
         self.assertNotIn("b/y.py", out)
 
+    def test_an_absolute_path_through_a_link_is_read_like_a_relative_one(self):
+        root = tree({"a/x.py": "def one():\n    guard()\n", "b/y.py": "def two():\n    pass\n"})
+        link = Path(tempfile.mkdtemp()) / "link"
+        link.symlink_to(root)
+        out = self.run_checks(root, str(link / "a"), "--check", "guard")
+        self.assertIn("a/x.py:1", out)
+        self.assertNotIn("b/y.py", out)
+
     def test_without_a_named_check_the_project_s_own_are_found(self):
         """A reviewer skipped the table when it had to name the checks first; the script now finds them."""
         root = tree({"src/handlers/pages.rs": (
