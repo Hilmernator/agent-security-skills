@@ -70,9 +70,23 @@ BODY_CHECKS = {"expect_text", "forbid_text", "expect_canary", "forbid_canary", "
 SECRET_SHAPES = (("password-hash", re.compile(r"\$2[abxy]\$\d\d\$[./A-Za-z0-9]{53}|\bscrypt:\d+:\d+:\d+\$|\bpbkdf2:sha(?:1|256|512):\d+\$"
                                               r"|\bpbkdf2_sha(?:1|256)\$\d+\$|\$argon2(?:id|i|d)\$v=\d+\$|\$[56]\$(?:rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{43}")),
                  ("private-key", re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----")),
-                 ("cloud-access-key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")))
+                 ("cloud-access-key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
+                 # user:password@ in a URL, the password not masked
+                 ("credentials-in-url", re.compile(r"\b[a-z][a-z0-9+.-]{1,15}://[^\s/:@\"'<>]{1,64}:(?![*xX•.]*@)[^\s/@\"'<>]{1,128}@[A-Za-z0-9.-]")),
+                 # a URL parameter named for a secret, with a value long enough to be one
+                 ("secret-in-url", re.compile(r"[?&](?:token|access_token|auth_token|api_key|apikey|key|secret|password)=(?![*xX•.\-]*(?:[&\"'\s<]|\Z))[^&\"'\s<>]{8,}", re.I)),
+                 # an Authorization header value written into an answer
+                 ("basic-credentials", re.compile(r"\bBasic [A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9+/=])")))
 # A JSON field whose name says it holds a secret and whose value is not masked. Tokens a sign-in hands out are not among these names.
 SECRET_FIELD = re.compile(r"(?:^|[_-])(?:password|passwd|password_hash|hashed_password|secret|client_secret|secret_key|private_key|api_key|apikey)\Z", re.I)
+SECRET_CAMEL = re.compile(r"[a-z0-9](?:Password|Passwd|Secret|SecretKey|PrivateKey|ApiKey)\Z")  # basicAuthPassword, clientSecret
+
+
+def secret_name(name):
+    """A field named for a secret; hasPassword, is_secret and the like are flags about one."""
+    return bool(SECRET_FIELD.search(name) or SECRET_CAMEL.search(name)) and not re.match(r"(?:has|is)(?:[_-]|[A-Z])", name)
+# The same field in JSON a page embeds (a single-page app's boot data, a state script): "name": "value".
+EMBEDDED_FIELD = re.compile(r'"([A-Za-z_][A-Za-z0-9_-]{0,63})"\s*:\s*"([^"\\]{1,512})"')
 MASKED = re.compile(r"[*xX•.\-]*\Z")
 # A lowercase DNS name on port 443. The last label starts with a letter, so an IP address never matches.
 REMOTE = re.compile(r"https://(?=[a-z0-9.-]{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]\Z")
@@ -154,13 +168,17 @@ MAX_JSON_DEPTH = 512
 def secret_shaped(text, actual):
     """[{kind, field?}] for secret-shaped values in one answer, at most 10; never the value itself."""
     found = [{"kind": kind} for kind, shape in SECRET_SHAPES if shape.search(text)]
+    if actual is None:  # not JSON: a page, whose embedded JSON is read by its field names
+        # ponytail: only double-quoted JSON in the text; JSON inside an HTML attribute (&quot;) is not read. Add it when a page is seen to carry it.
+        found += [{"kind": "secret-named-field", "field": m[1][:120]} for m in EMBEDDED_FIELD.finditer(text[:2_000_000])
+                  if secret_name(m[1]) and not MASKED.fullmatch(m[2])][:10]
     stack = [("", actual)]
     while stack and len(found) < 20:
         where, item = stack.pop()
         if isinstance(item, dict):
             for key, value in item.items():
                 name = f"{where}.{key}" if where else str(key)
-                if isinstance(value, str) and SECRET_FIELD.search(str(key)) and value and not MASKED.fullmatch(value):
+                if isinstance(value, str) and secret_name(str(key)) and value and not MASKED.fullmatch(value):
                     found.append({"kind": "secret-named-field", "field": re.sub(r"\.\d+(?=\.|\Z)", "[]", name)[:120]})
                 elif isinstance(value, (dict, list)):
                     stack.append((name, value))

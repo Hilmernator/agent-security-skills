@@ -671,6 +671,20 @@ class DastTests(unittest.TestCase):
         self.assertEqual(dast.secret_shaped("$2b$12$" + "a" * 53 + " -----BEGIN RSA PRIVATE KEY----- AKIAABCDEFGHIJKLMNOP", None),
                          [{"kind": "password-hash"}, {"kind": "private-key"}, {"kind": "cloud-access-key"}])
 
+    def test_a_page_is_read_for_credentials_in_urls_and_for_the_json_it_embeds(self):
+        page = ('<html><script>window.boot = {"datasources": {"db": {"basicAuthPassword": "synthetic-pw", "url": "http://db"}},'
+                ' "hasPassword": "yes", "client_secret": "********"};</script>'
+                '<a href="https://repo.example/p.zip?token=synthetic123456">p</a> mysql://app:synthetic@db.internal/x'
+                ' Authorization: Basic c3ludGhldGljOnB3MTIz</html>')
+        self.assertEqual(dast.secret_shaped(page, None),
+                         [{"kind": "credentials-in-url"}, {"kind": "secret-in-url"}, {"kind": "basic-credentials"},
+                          {"kind": "secret-named-field", "field": "basicAuthPassword"}])
+        # masked, short or harmless values, and flags about a secret, are not secrets
+        self.assertEqual(dast.secret_shaped('postgres://app:***@db ?key=******** ?page=12345678 /reset?token=abc'
+                                            ' <p>Basic plan</p>', None), [])
+        self.assertEqual(dast.secret_shaped("{}", {"user": {"clientSecret": "s1", "is_secret": "no", "hasPassword": "y"}}),
+                         [{"kind": "secret-named-field", "field": "user.clientSecret"}])
+
     def test_the_review_names_the_checks_that_failed(self):
         server, target = self.server()
         plan = self.plan(target)
