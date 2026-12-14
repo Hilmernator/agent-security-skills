@@ -64,6 +64,19 @@ With `--active` three more add-ons of the same pinned archive are extracted: `as
 
 Measured on 2026-12-14 on macOS with Homebrew's OpenJDK 21 against the collection's test server: ZAP raised reflected cross-site scripting on the marked case's parameter (query and JSON body), sent no request to the unmarked page or the sign-in, kept the case's session cookie on every request, and its log held no connection attempt to another host. This is ZAP's configuration, not an OS network sandbox. No run against a real application yet.
 
+## Probes
+
+`scripts/probe.py` drives three tools, each installed once with Homebrew and each MIT-licensed: `brew install ffuf nuclei schemathesis`, then `nuclei -update-templates` once to fetch the community templates into `~/nuclei-templates`. Versions run when this was written: ffuf 2.3.0, nuclei 3.11.1 with templates 10.5.4, Schemathesis 4.35.3.
+
+What each probe is held to, in the script and not by instruction:
+
+- Target: `http://127.0.0.1:PORT` (or `localhost`, `::1`) and nothing else; an API description by URL only from that origin.
+- Time: `--seconds`, 30 to 900, default 300, and the process is killed a minute after.
+- ffuf: the skill's own list `scripts/paths.txt`, 50 requests a second, 5 threads, calibrated against the app's answer to a made-up path so a catch-all page does not count, 404 filtered.
+- nuclei: http templates only, no out-of-band service (`-ni`), no update check, templates tagged `dos` left out, 50 requests a second, no request or response bodies in its output.
+- Schemathesis: 1200 requests a minute, 2 workers, no redirects followed, `GET` only without `--allow-writes`; the checks that only compare answers to the description's shapes are left out. Identities come from `DAST_` variables, are written into the run's private folder for the tool and are never printed.
+- Output: raw files in `<run>/private/`, a summary without bodies printed and saved as `summary.json`; the `DAST_` variables are removed from the tool's environment.
+
 ## License boundary
 
 ZAP core and the selected add-on source projects use Apache-2.0. The distribution contains third-party dependencies with their own notices; do not describe the entire ZIP as permissive-only or as already cleared by an employer. This profile does not change the separate source-review toolchain's license allowlist.
