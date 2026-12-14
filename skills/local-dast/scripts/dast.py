@@ -1057,6 +1057,8 @@ def main():
     parser.add_argument("--policy", type=Path, metavar="PROFILE",
                         help="security/profile.md of the source repository; its Access policy table judges the cases tagged with policy")
     parser.add_argument("--out", type=Path, metavar="FOLDER", help="An existing private folder to make the run directory in, instead of the system's temporary folder")
+    parser.add_argument("--routes", type=Path, metavar="ROUTES_JSON",
+                        help="The Routes list; with --out, the output then counts the routes that no run in that folder has asked yet")
     parser.add_argument("--only", action="append", metavar="CASE",
                         help="Run this case and what it names (requires, after, same_as, the cases its values come from, the sign-in of its session); may be given more than once")
     parser.add_argument("--remote", metavar="ORIGIN",
@@ -1091,7 +1093,16 @@ def main():
     if args.active and (args.remote or not args.allow_writes or not args.zap_archive):
         parser.error("--active needs a loopback target, --allow-writes and --zap-archive")
     directory, report = run(plan, args.zap_archive, args.java, args.allow_writes, args.remote, policy, args.out, args.active)
-    print(json.dumps({"status": report["status"], "report": str(directory / "report.json"), "review": str(directory / "review.md")}))
+    # After every run, how much of the route list is still unasked: the number stands in front of whoever writes the next plan.
+    left = "not given: pass --routes <routes.json> with --out, and each run says which routes still have no case"
+    if args.routes and args.out:
+        import coverage as asked  # the script beside this one
+        try:
+            result = asked.coverage(asked.read_routes(args.routes), list(asked.ran_cases(args.out)))
+            left = {"of": result["routes"], **{name: len(result[name]) for name in ("missing", "one_identity", "never_worked", "not_a_route")}}
+        except (OSError, ValueError, KeyError, TypeError):
+            left = "unreadable: a nonempty list of {method, path}; see coverage.py"
+    print(json.dumps({"status": report["status"], "report": str(directory / "report.json"), "review": str(directory / "review.md"), "routes": left}))
     return {"no-candidates": 0, "candidates": 1, "incomplete": 2}[report["status"]]
 
 

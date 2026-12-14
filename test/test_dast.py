@@ -1195,6 +1195,12 @@ class DastTests(unittest.TestCase):
         self.assertEqual(reads[2], {"id": "info-as-peer", "path": "/api/docs.info", "requires": ["info"], "expect_status": [401, 403, 404], "method": "POST",
                                     "json": {"id": "doc-1"}, "session": "peer", "forbid_text": ["synthetic"]})
         rpc = [{"method": "POST", "path": "/api/docs.info", "object": True}, {"method": "POST", "path": "/api/docs.list"}]
+        # The runner says after every run how much of the list is still unasked.
+        (where / "routes.json").write_text(json.dumps(routes))
+        (where / "plan.json").write_text(json.dumps({"target": target, "cases": [{"id": "search-again", "path": "/api/docs/search", "expect_status": [200, 401, 403, 404]}]}))
+        ran = subprocess.run([sys.executable, str(Path(dast.__file__)), str(where / "plan.json"), "--http-only", "--out", str(where), "--routes", str(where / "routes.json")],
+                             capture_output=True, text=True)
+        self.assertEqual(json.loads(ran.stdout)["routes"], {"of": 6, "missing": 2, "one_identity": 1, "never_worked": 0, "not_a_route": 1}, ran.stdout + ran.stderr)
         (where / "rpc.json").write_text(json.dumps(rpc))  # the command reads the mark as well as the function does
         told = subprocess.run([sys.executable, str(Path(coverage.__file__)), str(where / "rpc.json"), str(where)], capture_output=True, text=True)
         self.assertEqual((told.returncode, json.loads(told.stdout)["missing"]), (1, ["POST /api/docs.info", "POST /api/docs.list"]), told.stdout)

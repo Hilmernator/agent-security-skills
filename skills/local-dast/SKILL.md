@@ -89,9 +89,9 @@ Done when each route of `routes.json` without a `why_not` has at least one case 
 
 ## 5. Run
 
-`scripts/dast.py <plan.json> --zap-archive <zip> --java <absolute-java-path> [--allow-writes] [--active] [--remote https://<host>] [--policy <source-repository>/security/profile.md]`
+`scripts/dast.py <plan.json> --zap-archive <zip> --java <absolute-java-path> [--allow-writes] [--active] [--out <folder>] [--routes <routes.json>] [--remote https://<host>] [--policy <source-repository>/security/profile.md]`
 
-It prints paths to `report.json` and `review.md` in a new private run directory, made in the system's temporary folder or in the existing private folder given with `--out`. Exit 0 = no candidates in this scope, 1 = candidates/assertion failures, 2 = incomplete. Continue investigating useful evidence from partial runs, preserving every gap.
+It prints paths to `report.json` and `review.md` in a new private run directory, made in the system's temporary folder or in the existing private folder given with `--out`. Exit 0 = no candidates in this scope, 1 = candidates/assertion failures, 2 = incomplete. Give every run the same `--out` folder and `--routes`: its line of output then counts the routes of the list that no run has asked yet (`missing`), that one identity alone asked (`one_identity`) and that never worked for a real object (`never_worked`). The list is written before the first plan, not after the last; a delivery says how many routes were left, whatever the number. Continue investigating useful evidence from partial runs, preserving every gap.
 
 After the runs of a plan, `scripts/coverage.py <routes.json> <out folder> <questions.json>` says which routes still have no case that ran, which objects only one identity asked for, which routes that name an object never answered a passing case with success (`never_worked`: write the control that makes the object first), which cases hit a path the list does not hold, and which questions are unanswered or were answered with cases that did not run. Write the next plan from that answer and run again; the mapping is finished when it exits 0, not when the first plans have run.
 

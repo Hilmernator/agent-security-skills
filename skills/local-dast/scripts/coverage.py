@@ -135,16 +135,21 @@ def questions(answers, ran):
     return {"unanswered": unanswered, "unasked": unasked}
 
 
+def read_routes(path):
+    routes = json.loads(Path(path).read_text())
+    if not isinstance(routes, list) or not routes or any(
+            not isinstance(route, dict) or not isinstance(route.get("method"), str) or not isinstance(route.get("path"), str)
+            or not route["path"].startswith("/") or set(route) - {"method", "path", "why_not", "one_identity", "who", "object"} for route in routes):
+        raise ValueError("routes.json is a nonempty list of {method, path}")
+    return routes
+
+
 def main(argv):
     if len(argv) not in (3, 4):
         print(__doc__)
         return 2
     try:
-        routes = json.loads(Path(argv[1]).read_text())
-        if not isinstance(routes, list) or not routes or any(
-                not isinstance(route, dict) or not isinstance(route.get("method"), str) or not isinstance(route.get("path"), str)
-                or not route["path"].startswith("/") or set(route) - {"method", "path", "why_not", "one_identity", "who", "object"} for route in routes):
-            raise ValueError
+        routes = read_routes(argv[1])
         cases = list(ran_cases(argv[2]))
         result = {**coverage(routes, cases), **questions(json.loads(Path(argv[3]).read_text()) if len(argv) == 4 else {}, {case[3] for case in cases})}
     except (OSError, ValueError, KeyError, TypeError):
