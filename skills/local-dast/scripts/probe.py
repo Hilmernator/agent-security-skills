@@ -257,7 +257,7 @@ def discover(origin, private, who, seconds, writes):
 def nuclei(origin, private, who, seconds, writes, tags=None):
     raw = private / "nuclei.jsonl"
     # No out-of-band service, no update check, http templates only; a template that floods is left out.
-    argv = [tool("nuclei"), "-u", origin, "-pt", "http", "-ni", "-duc", "-etags", "dos", "-rl", "50", "-c", "10", "-timeout", "5",
+    argv = [tool("nuclei"), "-u", origin, "-pt", "http", "-ni", "-duc", "-etags", "dos", "-rl", "100", "-c", "20", "-timeout", "5",
             "-retries", "0", "-jsonl", "-o", str(raw), "-silent", "-nc", "-omit-raw"]
     if tags:
         argv += ["-tags", tags]
@@ -274,13 +274,16 @@ def nuclei(origin, private, who, seconds, writes, tags=None):
     return status, sorted(seen.values(), key=lambda f: (RANK.get(f["severity"], 5), f["template"], f["path"]))
 
 
-def schema(origin, private, who, seconds, writes, location):
+def check_location(origin, location):
     if location.startswith(("http://", "https://")):
         parts = urlsplit(location)
         if origin_of(f"{parts.scheme}://{parts.netloc}") != origin:
             raise ValueError("the API description must come from the same origin as the target, or from a file")
     elif not Path(location).is_file():
         raise ValueError(f"no such API description: {location}")
+
+
+def schema(origin, private, who, seconds, writes, location):
     raw = private / "schemathesis.json"
     argv = [tool("schemathesis")]
     if who:
@@ -316,7 +319,7 @@ def main():
     parser.add_argument("--out", required=True, help="the private folder the runs of dast.py use")
     parser.add_argument("--as", dest="who", nargs=3, action="append", metavar=("NAME", "HEADER", "DAST_VARIABLE"))
     parser.add_argument("--allow-writes", action="store_true", help="schema: send every method, not only GET")
-    parser.add_argument("--seconds", type=int, default=300, help="time budget, 30 to 900 (default 300)")
+    parser.add_argument("--seconds", type=int, help="time budget, 30 to 900 (default 300; nuclei 900)")
     parser.add_argument("--tags", help="nuclei: only templates with these tags")
     parser.add_argument("--path", action="append", help="sql, xss, jwt: the request's path and query; browser: a page (repeatable)")
     parser.add_argument("--method", default="GET", help="sql, xss, jwt: the request's method (default GET)")
@@ -328,6 +331,9 @@ def main():
     try:
         origin = origin_of(args.origin)
         who = identities(args.who)
+        args.seconds = args.seconds or (900 if args.command == "nuclei" else 300)
+        if args.command == "schema":
+            check_location(origin, args.location)
         if not 30 <= args.seconds <= 900:
             raise ValueError("--seconds is 30 to 900")
         if args.tags and (args.command != "nuclei" or not TAGS.match(args.tags)):

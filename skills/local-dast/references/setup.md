@@ -71,9 +71,9 @@ Measured on 2026-12-14 on macOS with Homebrew's OpenJDK 21 against the collectio
 What each probe is held to, in the script and not by instruction:
 
 - Target: `http://127.0.0.1:PORT` (or `localhost`, `::1`) and nothing else; an API description by URL only from that origin.
-- Time: `--seconds`, 30 to 900, default 300, and the process is killed a minute after.
+- Time: `--seconds`, 30 to 900, default 300 (nuclei 900: its full template set takes most of that on a real app), and the process is killed a minute after.
 - ffuf: the skill's own list `scripts/paths.txt`, 50 requests a second, 5 threads, calibrated against the app's answer to a made-up path so a catch-all page does not count, 404 filtered.
-- nuclei: http templates only, no out-of-band service (`-ni`), no update check, templates tagged `dos` left out, 50 requests a second, no request or response bodies in its output.
+- nuclei: http templates only, no out-of-band service (`-ni`), no update check, templates tagged `dos` left out, 100 requests a second, no request or response bodies in its output.
 - Schemathesis: 1200 requests a minute, 2 workers, no redirects followed, `GET` only without `--allow-writes`; the checks that only compare answers to the description's shapes are left out. Identities come from `DAST_` variables, are written into the run's private folder for the tool and are never printed.
 - sqlmap: level 2, risk 1 (no payload that may change data), 2 threads, the request given and nothing it crawls; `--allow-writes` for any method but `GET`.
 - dalfox: no blind callback, no remote payload or word lists, no outside scripts fetched, 50 requests a second; `--allow-writes` for any method but `GET`.
