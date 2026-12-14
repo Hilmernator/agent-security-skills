@@ -1194,7 +1194,7 @@ class DastTests(unittest.TestCase):
              "expect_status": [200], "expect_text": ["synthetic"], "denied_to": ["peer"]}]})["cases"]
         self.assertEqual(reads[2], {"id": "info-as-peer", "path": "/api/docs.info", "requires": ["info"], "expect_status": [401, 403, 404], "method": "POST",
                                     "json": {"id": "doc-1"}, "session": "peer", "forbid_text": ["synthetic"]})
-        rpc = [{"method": "POST", "path": "/api/docs.info", "object": True}, {"method": "POST", "path": "/api/docs.list"}]
+        rpc = [{"method": "POST", "path": "/api/docs.info", "object": True}, {"method": "POST", "path": "/api/docs.list", "found": True}]
         # The runner says after every run how much of the list is still unasked.
         (where / "routes.json").write_text(json.dumps(routes))
         (where / "plan.json").write_text(json.dumps({"target": target, "cases": [{"id": "search-again", "path": "/api/docs/search", "expect_status": [200, 401, 403, 404]}]}))

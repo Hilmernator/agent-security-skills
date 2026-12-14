@@ -140,7 +140,7 @@ def read_routes(path):
     routes = json.loads(Path(path).read_text())
     if not isinstance(routes, list) or not routes or any(
             not isinstance(route, dict) or not isinstance(route.get("method"), str) or not isinstance(route.get("path"), str)
-            or not route["path"].startswith("/") or set(route) - {"method", "path", "why_not", "one_identity", "who", "object"} for route in routes):
+            or not route["path"].startswith("/") or set(route) - {"method", "path", "why_not", "one_identity", "who", "object", "found"} for route in routes):
         raise ValueError("routes.json is a nonempty list of {method, path}")
     return routes
 

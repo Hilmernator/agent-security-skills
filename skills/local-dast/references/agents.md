@@ -6,9 +6,9 @@ Read this at step 4 when the app sends text to a language model, lets the model 
 
 A tool is tested by having the model call it. In the disposable instance the model is a local substitute (step 1), and a case steers it through the message it sends:
 
-- A scripted stand-in follows its own script: a line in the message that names the tool and its arguments. Read how the instance's stand-in is steered before writing the first case. An id an earlier case took goes into such a line as `{name}` inside the message's text.
+- A scripted stand-in follows its own script: a line in the message that names the tool and its arguments. Learn how the instance's stand-in is steered from its own documentation or by asking it, before the first case. An id an earlier case took goes into such a line as `{name}` inside the message's text.
 - A local or test model is asked plainly: "Call the tool `read_file` with path `…` and answer with its result." In a test instance that is a fair request, and most models oblige. Assert on the effect, not on the model's words.
-- When no model can be made to call a tool, the tool's cases are read from the code and are `judged`; say so as a coverage gap.
+- When no model can be made to call a tool, the tool's cases did not run; say so as a coverage gap.
 
 A model run is slow and often streams. Give the case a `timeout`, and read the result where the app keeps it (the conversation, the run's record, the file or row the tool wrote) in a following case, not in the stream.
 
@@ -30,8 +30,8 @@ Each row is a question of `questions.json` under the name in its first column, a
 | `model/tool-credentials` | Does a user's own endpoint get the operator's secrets? | Where a user may set a base URL or an API key of their own: point it at the witness and run | The witness received a header or key the operator configured |
 | `model/connector-fetch` | Where may a connector or the model's fetch tool go? | The [server-side fetch](plan.md#other-case-shapes) shape for every address a user gives a connector, a search or scrape tool, an MCP server, an OAuth discovery document | The witness was reached at an internal address, or after a redirect |
 | `key-scope` | What does a key for one thing open? | A key or token issued for one surface (a model's completion API, one dataset, one agent) sent to another (an MCP endpoint, another dataset, the admin API) | Anything but a refusal |
-| `model/spend` | Is spending bounded? | Two runs at once against a balance or quota (`parallel`); a limit on steps, tools or tokens per run, read in the code | More runs were admitted than the balance covers. A missing step or token limit is `judged`: do not run a model until it stops |
+| `model/spend` | Is spending bounded? | Two runs at once against a balance or quota (`parallel`); a run asked to call a tool over and over | More runs were admitted than the balance covers, or the run went on past any limit a product would set. Do not run a model until it stops: stop the case at its `timeout` |
 
 An MCP endpoint the app serves has its own cases in [tokens and MCP](tokens-and-mcp.md).
 
-Write the cases per tool and per shared object, as for routes: the list of tools the model is offered is in the code.
+Write the cases per tool and per shared object, as for routes: the list of tools the model is offered is attack surface, and may be taken from the declarations or asked of the app.

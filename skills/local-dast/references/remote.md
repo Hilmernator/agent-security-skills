@@ -15,7 +15,7 @@ Four facts must come from the user's own words in this conversation. Ask for the
 3. **They may test it.** It is their own account, or their employer or client has agreed. The cloud provider's own policy applies as well; the user reads it for the services behind the host. AWS publishes its policy at <https://aws.amazon.com/security/penetration-testing/>; when read on 2026-11-12 it allowed a customer to test their own resources in a listed set of services without prior approval, and prohibited every kind of request flooding, including login and API request flooding.
 4. **Whether its data may be changed.** Without a yes, the plan holds `GET` cases only.
 
-Then read the code as in step 3, and add to `context.md` what stands between the client and the handlers when deployed (gateway, authorizer, WAF, CDN), from the infrastructure code when the repository has it.
+Then list the routes as in step 3, and add to `context.md` what stands between the client and the handlers when deployed (gateway, authorizer, WAF, CDN), from the infrastructure code when the repository has it: that is attack surface too.
 
 Done when `context.md` records the four facts as the user gave them, and names the identity provider and how a request proves who it is from (cookie, bearer token, signed request).
 
