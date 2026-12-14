@@ -50,8 +50,20 @@ QUESTIONS = {
     "upload": "uploads: size, type, served content type, whose object",
     "race": "something single-use or a balance, sent several times at once",
     "published-secrets": "a key, password or token the project publishes in its example configuration",
-    "model-and-tools": "model, tool and agent flows",
-    "tokens": "bearer tokens from an identity provider, API keys of one surface sent to another, an MCP endpoint",
+    "tokens": "bearer tokens from an identity provider, an MCP endpoint",
+    "key-scope": "an API key or token issued for one thing (a project, a dataset, one API), sent to another",
+    # The rows of references/agents.md. An app with no model answers them all at once: {"model": {"why_not": "the app calls no model"}}.
+    "model/tool-arguments": "a tool called with another's id, owner or tenant in its arguments",
+    "model/tool-files": "a file or shell tool sent outside its folder",
+    "model/tool-environment": "what a shell or code tool's process can read of the server's environment and configuration",
+    "model/retrieval": "retrieval asked for another tenant's document",
+    "model/injected-text": "an instruction in what a run reads (a document, a tool's result, a shared skill or prompt) acted on as the user",
+    "model/output": "the model's answer shown as markup, and what the page that shows it may load",
+    "model/anothers-run": "another's run or conversation approved, stopped, resumed, read or posted into",
+    "model/shared-objects": "a shared agent, prompt, skill or connector changed, shadowed by name, or made visible by a member",
+    "model/tool-credentials": "a tool's, connector's or model endpoint's stored secret after its address changed, and a user's own endpoint given the operator's",
+    "model/connector-fetch": "the addresses a connector, a fetch tool, an MCP client or a discovery document may reach, redirects included",
+    "model/spend": "runs at once against a balance; a limit on steps, tools or tokens per run",
 }
 PARAMETER = re.compile(r"\{[^/]*\}|:[A-Za-z_][A-Za-z0-9_]*|<[^/]*>")
 
@@ -102,8 +114,9 @@ def questions(answers, ran):
     """The questions nobody answered, and those whose cases never ran."""
     if not isinstance(answers, dict) or any(not isinstance(entry, dict) for entry in answers.values()):
         raise ValueError
-    unanswered = [name for name in QUESTIONS if not (answers.get(name, {}).get("cases") or answers.get(name, {}).get("why_not"))]
-    unasked = [name for name in QUESTIONS if answers.get(name, {}).get("cases") and not set(answers[name]["cases"]) & ran]
+    asked = [name for name in QUESTIONS if not (name.startswith("model/") and answers.get("model", {}).get("why_not"))]
+    unanswered = [name for name in asked if not (answers.get(name, {}).get("cases") or answers.get(name, {}).get("why_not"))]
+    unasked = [name for name in asked if answers.get(name, {}).get("cases") and not set(answers[name]["cases"]) & ran]
     return {"unanswered": unanswered, "unasked": unasked}
 
 

@@ -534,7 +534,7 @@ class DastTests(unittest.TestCase):
             self.assertEqual(server.paths, ["/object", sent])
             self.assertEqual(server.writes, [("PUT", "/objects/synthetic-id-canary")])
             self.assertEqual(json.loads(har["log"]["entries"][2]["request"]["postData"]["text"]),
-                             {"title": "synthetic-id-canary", "tags": ["synthetic-id-canary", "x{who}"]})
+                             {"title": "synthetic-id-canary", "tags": ["synthetic-id-canary", "xsynthetic-id-canary"]})
             self.assertNotIn("canary", json.dumps(rows))
             # ZAP's alerts are mapped to cases by the URL that was sent, so the analysis gets the filled paths; the reports get neither.
             with patch.object(dast, "verify_archive"), patch.object(dast, "analyze", return_value=([], {"status": "complete"})) as analyze:
@@ -1158,7 +1158,8 @@ class DastTests(unittest.TestCase):
         # Every question of step 4 is answered: by cases that ran, or by the reason the app gives it nothing to ask.
         ran = {case[3] for case in coverage.ran_cases(where)}
         self.assertEqual(coverage.questions({}, ran), {"unanswered": list(coverage.QUESTIONS), "unasked": []})
-        answers = {name: {"why_not": "the app has none"} for name in coverage.QUESTIONS}
+        answers = {"model": {"why_not": "the app calls no model"}, **{name: {"why_not": "the app has none"} for name in coverage.QUESTIONS if not name.startswith("model/")}}
+        self.assertEqual(coverage.questions({**answers, "model": {}}, ran)["unanswered"], [name for name in coverage.QUESTIONS if name.startswith("model/")])
         answers.update({"id-in-body": {"cases": ["owner-reads"]}, "race": {"cases": ["never-ran"]}, "upload": {}})
         self.assertEqual(coverage.questions(answers, ran), {"unanswered": ["upload"], "unasked": ["race"]})
         (where / "questions.json").write_text(json.dumps(answers))
@@ -1171,6 +1172,24 @@ class DastTests(unittest.TestCase):
             {"id": "create", "path": "/users/dast-peer-{run}", "method": "POST", "json": {"title": "dast-doc-{run}", "tags": ["{run}", "x-{run}"]},
              "expect_status": [200], "expect_text": ["dast-doc-{run}"], "take": {"who": ["changed_by"]}},
             {"id": "read", "path": "/users/dast-peer-{run}?as={who}", "headers": {"X-Marker": "m-{run}"}, "expect_status": [200]}]}
+        # A taken value fills part of a longer text as well, which is how an id reaches a tool call written in a message; another brace is the text's own.
+        told = {"target": target, "cases": [
+            plan["cases"][0],
+            {"id": "tell", "path": "/chat", "method": "POST", "json": {"title": "call close_task {\"user\": \"{who}\", \"note\": \"{literal}\"}"}, "expect_status": [200],
+             "expect_text": ["\\\"user\\\": \\\"{who}\\\""]},
+            {"id": "early", "path": "/chat", "method": "POST", "json": {"title": "task {later}"}, "expect_status": [200]},
+            {"id": "late", "path": "/", "expect_status": [200], "take": {"later": ["id"]}}]}
+        with patch.object(dast, "INTERVAL", 0):
+            rows, har = dast.capture(told, writes=True, tag="abc123")
+        self.assertEqual([(row["state"], row.get("gap")) for row in rows], [("pass", None), ("pass", None), ("not-run", "value-not-taken"), ("pass", None)])
+        self.assertEqual(json.loads(har["log"]["entries"][1]["request"]["postData"]["text"]), {"title": 'call close_task {"user": "anonymous", "note": "{literal}"}'})
+        upload = {"id": "upload", "path": "/files", "method": "POST", "multipart": {"file": {"filename": "note-{run}.txt", "text": "by {who}"}}, "expect_status": [200]}
+        dast.validate_plan({"target": target, "cases": [plan["cases"][0], upload]}, writes=True)
+        body, _ = dast.sent_body(dast.filled(upload, {"run": "abc123", "who": "peer"}))
+        self.assertIn(b'filename="note-abc123.txt"', body)
+        self.assertIn(b"by peer", body)
+        self.assertEqual([case["id"] for case in dast.only(told, ["tell"])["cases"]], ["create", "tell"])
+        server.paths.clear(), server.writes.clear()
         where = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: shutil.rmtree(where))
         with patch.object(dast, "INTERVAL", 0):

@@ -178,6 +178,20 @@ def references(case):
     return {name for text in inline for name in REFERENCE.findall(text)} | {name for field in TYPED + TEXTUAL for name in strings(case.get(field))}
 
 
+def embedded(case):
+    """The names that stand inside a longer body or check text: "task {task} of {run}". They are filled when a case has taken them."""
+    def strings(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+        elif isinstance(value, str) and not WHOLE.match(value):
+            yield from REFERENCE.findall(value)
+    return {name for field in TYPED + TEXTUAL for name in strings(case.get(field))}
+
+
 def filled(case, values):
     """The case as sent and checked: every {name} replaced by the value an earlier answer gave. A JSON value keeps its type."""
     def fill(value, shape):
@@ -185,8 +199,9 @@ def filled(case, values):
             return {key: fill(item, shape) for key, item in value.items()}
         if isinstance(value, list):
             return [fill(item, shape) for item in value]
-        if isinstance(value, str) and not WHOLE.match(value) and "run" in values:
-            return value.replace("{run}", str(values["run"]))  # a name of the run's own: "dast-peer-{run}"
+        if isinstance(value, str) and not WHOLE.match(value):
+            # Inside a longer text a known name is filled and any other brace is the text's own: "dast-peer-{run}", "run task {task}".
+            return REFERENCE.sub(lambda match: str(values[match.group(1)]) if match.group(1) in values else match.group(0), value)
         return shape(values[value[1:-1]]) if isinstance(value, str) and WHOLE.match(value) else value
     case = dict(case, path=REFERENCE.sub(lambda match: str(values[match.group(1)]), case["path"]))
     if "headers" in case:
@@ -269,7 +284,7 @@ def only(plan, wanted):
             keep.add(name)
             case = cases[name]
             queue += [*case.get("requires", []), *case.get("after", []), *([case["same_as"]] if "same_as" in case else []),
-                      *(source[ref] for ref in references(case) if ref in source), *([sign_in[case["session"]]] if "session" in case else [])]
+                      *(source[ref] for ref in references(case) | embedded(case) if ref in source), *([sign_in[case["session"]]] if "session" in case else [])]
     return {**plan, "cases": [case for case in plan["cases"] if case["id"] in keep]}
 
 
@@ -446,7 +461,7 @@ def check_plan(plan, writes, remote, policy, absent, seen):
             raise ValueError("A form field has a plain name and a text or whole-number value")
         for part in case.get("multipart", {}).values():
             if not isinstance(part, str) and not (isinstance(part, dict) and {"filename", "text"} <= part.keys() <= {"filename", "text", "content_type"}
-                                                  and isinstance(part["filename"], str) and PART.fullmatch(part["filename"]) and isinstance(part["text"], str)
+                                                  and isinstance(part["filename"], str) and PART.fullmatch(part["filename"].replace("{run}", "run")) and isinstance(part["text"], str)
                                                   and isinstance(part.get("content_type", "a/b"), str) and MEDIA.fullmatch(part.get("content_type", "a/b"))):
                 raise ValueError("A multipart part is a text, or a file with filename, text and an optional content_type")
         body, _ = sent_body(case, absent)
@@ -587,6 +602,7 @@ def capture(plan, writes=False, remote=None, policy=None, tag=None):
     origin = validate_plan(plan, writes, remote, policy)
     observations, entries, seen_by_witness, passed, ran, sessions, bearers, answers, mcp = [], [], [], set(), set(), {}, {}, {}, {}
     values = {"run": tag or secrets.token_hex(3)}
+    takes = {name for case in plan["cases"] for name in case.get("take", {})}
     # A case that asks for more than the usual time per request brings that time with it.
     deadline = time.monotonic() + RUN_SECONDS * (1 if remote is not None else 2) + sum(max(0, c.get("timeout", 0) - REQUEST_SECONDS) for c in plan["cases"])
     for case in plan["cases"]:
@@ -602,7 +618,7 @@ def capture(plan, writes=False, remote=None, policy=None, tag=None):
         if any(name not in ran for name in case.get("after", [])):
             row["gap"] = "prerequisite-not-run"
             continue
-        if references(case) - values.keys():
+        if (references(case) | embedded(case) & takes) - values.keys():
             row["gap"] = "value-not-taken"
             continue
         case = filled(case, values)
