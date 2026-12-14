@@ -4,6 +4,10 @@
   probe.py discover <origin> --out DIR            ffuf: paths the instance answers that no route declares
   probe.py nuclei <origin> --out DIR              nuclei: known exposures, misconfigurations, default logins
   probe.py schema <origin> <openapi> --out DIR    Schemathesis: generated and stateful requests from the API description
+  probe.py sql <origin> --path P --out DIR        sqlmap: SQL injection in the parameters of one request
+  probe.py xss <origin> --path P --out DIR        dalfox: reflected, DOM and (with --view) stored XSS in one request
+  probe.py browser <origin> --path P --out DIR    Playwright: what pages run in a browser (dialogs, outside requests, cookies, stored tokens)
+  probe.py jwt <origin> --path P --as ... --out DIR   forged and altered JWTs against one protected request
 
 The origin is http://127.0.0.1:PORT. `--as NAME HEADER DAST_VARIABLE` sends a header as an identity (repeatable;
 for `schema`, two or more identities make Schemathesis replay each one's reads as the others). Each command prints a
@@ -14,6 +18,9 @@ import _python
 _python.ensure()
 
 import argparse  # noqa: E402
+import base64  # noqa: E402
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
@@ -22,7 +29,9 @@ import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
+from urllib.error import HTTPError, URLError  # noqa: E402
 from urllib.parse import urlsplit  # noqa: E402
+from urllib.request import HTTPRedirectHandler, Request, build_opener  # noqa: E402
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 HEADER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
@@ -30,7 +39,16 @@ NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
 TAGS = re.compile(r"[a-z0-9-]{1,32}(,[a-z0-9-]{1,32}){0,19}\Z")
 PATHS = Path(__file__).with_name("paths.txt")
 INSTALL = {"ffuf": "brew install ffuf", "nuclei": "brew install nuclei, then nuclei -update-templates",
-           "schemathesis": "brew install schemathesis"}
+           "schemathesis": "brew install schemathesis", "sqlmap": "brew install sqlmap", "dalfox": "brew install dalfox",
+           "uv": "brew install uv, then uv run --no-project --with playwright==1.66.0 playwright install --only-shell chromium"}
+PLAYWRIGHT = "playwright==1.66.0"
+REQUEST_PATH = re.compile(r"/[\x21-\x7e]{0,2047}\Z")
+# Secrets a signing key is too often left at; a token that verifies with one of them can be forged by anyone.
+WEAK_KEYS = ["secret", "secretkey", "secret-key", "secret_key", "changeme", "change-me", "changethis", "password", "123456", "jwt",
+             "jwtsecret", "jwt-secret", "jwt_secret", "your-secret", "your-256-bit-secret", "your_jwt_secret", "mysecret", "my-secret",
+             "supersecret", "super-secret", "default", "dev", "development", "test", "testing", "key", "private", "admin", "token",
+             "s3cr3t", "qwerty", "letmein", "example", "insecure", "notsecret", "shhhhh", "keyboard cat", "hello", "app", ""]
+DIGESTS = {"HS256": hashlib.sha256, "HS384": hashlib.sha384, "HS512": hashlib.sha512}
 # Conformance to the description is not a security question; what is left asks about errors, auth and objects.
 NOT_SECURITY = "status_code_conformance,content_type_conformance,response_headers_conformance,allow_header_conformance,positive_data_acceptance"
 RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "unknown": 5}
@@ -69,15 +87,166 @@ def tool(name):
     return path
 
 
-def call(argv, private, seconds):
+def call(argv, private, seconds, stdin=None, stdout=None):
     """Run a tool with a clean environment and a hard stop; 'complete' or why not."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("DAST_")}
-    with open(private / "log.txt", "w") as log:
+    with open(private / "log.txt", "a") as log:
         try:
-            code = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, cwd=private, timeout=seconds + 60).returncode
+            code = subprocess.run(argv, stdout=stdout or log, stderr=log if stdout else subprocess.STDOUT, input=stdin,
+                                  stdin=None if stdin is not None else subprocess.DEVNULL, env=env, cwd=private,
+                                  timeout=seconds + 60).returncode
         except subprocess.TimeoutExpired:
             return "cut-short"
     return "complete" if code in (0, 1) else f"exit-{code}"
+
+
+def request_path(path, data, method):
+    if not path or not REQUEST_PATH.match(path):
+        raise ValueError("--path is the request's path on the target, starting with /, query included")
+    if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+        raise ValueError("--method is GET, POST, PUT, PATCH or DELETE")
+    if data is not None and (len(data) > 8192 or "\n" in data):
+        raise ValueError("--data is one line of at most 8192 characters")
+
+
+def sql(origin, private, who, seconds, writes, path, data, method):
+    output = private / "sqlmap"
+    # Risk 1 leaves out the payloads that may change data (OR-based, heavy queries); level 2 adds cookies and more tests.
+    argv = [tool("sqlmap"), "-u", origin + path, "--batch", "--level", "2", "--risk", "1", "--threads", "2", "--timeout", "10",
+            "--retries", "0", "--time-sec", "3", "--output-dir", str(output), "--flush-session", "--disable-coloring", "--method", method]
+    if data is not None:
+        argv += ["--data", data]
+    for _, header, value in who[:1]:
+        argv += ["-H", f"{header}: {value}"]
+    status = call(argv, private, seconds)
+    found = []
+    for log in output.glob("*/log"):
+        for block in log.read_text(errors="replace").split("---"):
+            name = re.search(r"Parameter: (.+?) \((.+?)\)", block)
+            if name:
+                found.append({"parameter": name.group(1), "place": name.group(2),
+                              "techniques": re.findall(r"Type: (.+)", block), "dbms": None})
+        dbms = re.search(r"back-end DBMS: (.+)", log.read_text(errors="replace"))
+        for row in found:
+            row["dbms"] = dbms.group(1).strip() if dbms else None
+    return status, found
+
+
+def xss(origin, private, who, seconds, writes, path, data, method, view=None):
+    raw = private / "dalfox.json"
+    # No blind callback, no remote payload lists, no outside scripts: everything dalfox sends goes to the target.
+    argv = [tool("dalfox"), "url", origin + path, "--format", "json", "-o", str(raw), "--silence", "--no-color", "--timeout", "10",
+            "--workers", "10", "--rate-limit", "50", "--scan-timeout", str(seconds), "-X", method]
+    if data is not None:
+        argv += ["-d", data]
+    if view:
+        argv += ["--sxss", "--sxss-url", origin + view]
+    for _, header, value in who[:1]:
+        argv += ["-H", f"{header}: {value}"]
+    status = call(argv, private, seconds)
+    rows = json.loads(raw.read_text() or "[]") if raw.exists() else []
+    rows = rows if isinstance(rows, list) else rows.get("results") or rows.get("findings") or []
+    found = []
+    for row in rows:
+        found.append({key: row.get(key) for key in ("type", "inject_type", "param", "method", "severity", "cwe", "message_str") if key in row})
+    return status, found
+
+
+def browser(origin, private, who, seconds, writes, paths, marker, crawl):
+    job = {"origin": origin, "marker": marker, "paths": paths, "crawl": crawl, "limit": 50,
+           "headers": {header: value for _, header, value in who[:1]}}
+    raw = private / "browser.json"
+    with open(raw, "w") as out:
+        status = call([tool("uv"), "run", "--no-project", "--quiet", "--with", PLAYWRIGHT, "python", str(Path(__file__).with_name("browse.py"))],
+                      private, seconds, stdin=json.dumps(job).encode(), stdout=out)
+    try:
+        return status, json.loads(raw.read_text())
+    except ValueError:
+        return status if status != "complete" else "failed-see-private-log", {}
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def forged(token):
+    """[(name, token)]: the same token altered in the ways a verifier must refuse."""
+    head, body, signature = token.split(".")
+    header, claims = json.loads(unb64(head)), json.loads(unb64(body))
+    tampered = b64(json.dumps({**claims, "dast": 1}, separators=(",", ":")).encode())
+    out = [("signature-removed", f"{head}.{body}."), ("signature-altered", f"{head}.{body}.{signature[:-2] + ('AA' if signature[-2:] != 'AA' else 'BB')}"),
+           ("claims-altered", f"{head}.{tampered}.{signature}")]
+    for spelling in ("none", "None", "NONE", "nOnE"):
+        out.append((f"alg-{spelling}", f"{b64(json.dumps({**header, 'alg': spelling}, separators=(',', ':')).encode())}.{body}."))
+    unsigned = f"{b64(json.dumps({**header, 'alg': 'HS256', 'kid': '../../../../../../../dev/null'}, separators=(',', ':')).encode())}.{body}"
+    out.append(("kid-dev-null", f"{unsigned}.{b64(hmac.new(b'', unsigned.encode(), hashlib.sha256).digest())}"))
+    return out, header, claims
+
+
+def weak_key(token, header):
+    digest = DIGESTS.get(header.get("alg"))
+    if not digest:
+        return None
+    head, body, signature = token.split(".")
+    for index, key in enumerate(WEAK_KEYS):
+        if hmac.compare_digest(b64(hmac.new(key.encode(), f"{head}.{body}".encode(), digest).digest()), signature):
+            return index
+    return None
+
+
+def signed(header, claims, key):
+    head = b64(json.dumps(header, separators=(",", ":")).encode())
+    body = b64(json.dumps(claims, separators=(",", ":")).encode())
+    return f"{head}.{body}.{b64(hmac.new(key.encode(), f'{head}.{body}'.encode(), DIGESTS[header['alg']]).digest())}"
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def send(origin, path, method, header, value):
+    request = Request(origin + path, method=method, headers={header: value} if value is not None else {})
+    try:
+        with build_opener(NoRedirect).open(request, timeout=10) as answer:
+            return answer.status
+    except HTTPError as error:
+        return error.code
+    except (URLError, OSError):
+        return None
+
+
+def jwt(origin, private, who, seconds, writes, path, method):
+    if len(who) != 1:
+        raise ValueError("jwt takes exactly one --as, whose value is a JWT (with or without 'Bearer ')")
+    _, header_name, value = who[0]
+    prefix = "Bearer " if value.startswith("Bearer ") else ""
+    token = value[len(prefix):]
+    if token.count(".") != 2:
+        raise ValueError("the identity's value is not a JWT")
+    if method != "GET" and not writes:
+        raise ValueError("a jwt probe on a write needs --allow-writes")
+    variants, header, claims = forged(token)
+    key = weak_key(token, header)
+    if key is not None:  # the key is known: whether the instance checks expiry and audience is now a question it can answer
+        variants += [("forged-with-weak-key", signed(header, {**claims, "dast": 1}, WEAK_KEYS[key])),
+                     ("expired", signed(header, {**claims, "exp": 946684800, "iat": 946684700}, WEAK_KEYS[key]))]
+    control, anonymous = send(origin, path, method, header_name, value), send(origin, path, method, header_name, None)
+    rows = [{"variant": name, "status": send(origin, path, method, header_name, prefix + forged_token)} for name, forged_token in variants]
+    accepted = [row["variant"] for row in rows if row["status"] is not None and 200 <= row["status"] < 300]
+    (private / "jwt.json").write_text(json.dumps(rows))
+    if not (control and 200 <= control < 300):
+        return "control-failed", [], {"control": control, "anonymous": anonymous, "alg": header.get("alg")}
+    if anonymous and 200 <= anonymous < 300:
+        return "not-protected", [], {"control": control, "anonymous": anonymous, "alg": header.get("alg")}
+    found = [{"variant": name, "accepted": True} for name in accepted]
+    if key is not None:
+        found.insert(0, {"variant": "weak-signing-key", "accepted": True, "note": "the token verifies with a common key; the key is not printed"})
+    return "complete", found, {"control": control, "anonymous": anonymous, "alg": header.get("alg"), "variants": rows}
 
 
 def discover(origin, private, who, seconds, writes):
@@ -148,7 +317,7 @@ def schema(origin, private, who, seconds, writes, location):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("discover", "nuclei", "schema"))
+    parser.add_argument("command", choices=("discover", "nuclei", "schema", "sql", "xss", "browser", "jwt"))
     parser.add_argument("origin")
     parser.add_argument("location", nargs="?", help="schema: the OpenAPI document, a file or a URL on the same origin")
     parser.add_argument("--out", required=True, help="the private folder the runs of dast.py use")
@@ -156,6 +325,12 @@ def main():
     parser.add_argument("--allow-writes", action="store_true", help="schema: send every method, not only GET")
     parser.add_argument("--seconds", type=int, default=300, help="time budget, 30 to 900 (default 300)")
     parser.add_argument("--tags", help="nuclei: only templates with these tags")
+    parser.add_argument("--path", action="append", help="sql, xss, jwt: the request's path and query; browser: a page (repeatable)")
+    parser.add_argument("--method", default="GET", help="sql, xss, jwt: the request's method (default GET)")
+    parser.add_argument("--data", help="sql, xss: the request's body, one line (form or JSON)")
+    parser.add_argument("--view", help="xss: the page where a stored value shows; asks for stored XSS")
+    parser.add_argument("--marker", default="dast-xss", help="browser: the text a payload's dialog carries")
+    parser.add_argument("--crawl", action="store_true", help="browser: follow the pages' same-origin links (at most 50 pages)")
     args = parser.parse_args()
     try:
         origin = origin_of(args.origin)
@@ -166,6 +341,22 @@ def main():
             raise ValueError("--tags is for nuclei: lowercase tags, comma-separated")
         if (args.location is None) != (args.command != "schema"):
             raise ValueError("schema takes the API description; the others take none")
+        one = (args.path or [None])[0]
+        if args.command in ("sql", "xss", "jwt"):
+            if len(args.path or ()) != 1:
+                raise ValueError(f"{args.command} takes one --path")
+            request_path(one, args.data, args.method)
+            if args.method != "GET" and not args.allow_writes and args.command != "jwt":
+                raise ValueError(f"{args.command} on a {args.method} sends it hundreds of times: give --allow-writes")
+        if args.command == "browser":
+            if not args.path or len(args.path) > 50:
+                raise ValueError("browser takes 1 to 50 --path")
+            for page in args.path:
+                request_path(page, None, "GET")
+        if args.view:
+            request_path(args.view, None, "GET")
+        if not re.fullmatch(r"[a-z0-9-]{3,32}", args.marker):
+            raise ValueError("--marker is 3 to 32 lowercase letters, digits or hyphens")
         out = Path(args.out)
         if not out.is_dir():
             raise ValueError("--out must be an existing private folder")
@@ -174,6 +365,15 @@ def main():
         private.mkdir(mode=0o700)
         if args.command == "schema":
             status, found, extra = schema(origin, private, who, args.seconds, args.allow_writes, args.location)
+        elif args.command == "sql":
+            (status, found), extra = sql(origin, private, who, args.seconds, args.allow_writes, one, args.data, args.method), {}
+        elif args.command == "xss":
+            (status, found), extra = xss(origin, private, who, args.seconds, args.allow_writes, one, args.data, args.method, args.view), {}
+        elif args.command == "browser":
+            status, extra = browser(origin, private, who, args.seconds, args.allow_writes, args.path, args.marker, args.crawl)
+            found = [d for d in extra.get("dialogs", []) if d["marker"]] + [{"outside": host} for host in extra.get("outside", [])]
+        elif args.command == "jwt":
+            status, found, extra = jwt(origin, private, who, args.seconds, args.allow_writes, one, args.method)
         elif args.command == "nuclei":
             (status, found), extra = nuclei(origin, private, who, args.seconds, args.allow_writes, args.tags), {}
         else:
@@ -184,7 +384,7 @@ def main():
     summary = {"tool": args.command, "run": str(directory), "status": status, "as": [name for name, _, _ in who], "found": found, **extra}
     (directory / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
-    return 0 if status in ("complete", "time-spent") else 2
+    return 0 if status in ("complete", "time-spent", "not-protected") else 2
 
 
 if __name__ == "__main__":

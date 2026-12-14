@@ -1,7 +1,13 @@
+import base64
+import hashlib
+import hmac
 import json
 import os
+import sqlite3
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 import shutil
 import subprocess
 import sys
@@ -42,6 +48,62 @@ class Exposed(BaseHTTPRequestHandler):
                 return self.answer(400, b"bad")
             return self.answer(500 if number < 0 else 200, b"Traceback" if number < 0 else b"{}", "application/json")
         self.answer(404, b"none")
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def token(claims, key=b"secret"):
+    head, body = b64(b'{"alg":"HS256","typ":"JWT"}'), b64(json.dumps(claims).encode())
+    return f"{head}.{body}.{b64(hmac.new(key, f'{head}.{body}'.encode(), hashlib.sha256).digest())}"
+
+
+class Vulnerable(BaseHTTPRequestHandler):
+    """A query built from text, a reflected parameter, a page that runs script and calls out, a verifier that trusts alg."""
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self, status, body, kind="text/html", extra=()):
+        body = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        for name, value in extra:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        q = parse_qs(url.query).get("q", [""])[0]
+        if url.path == "/search":
+            db = sqlite3.connect(":memory:")
+            db.execute("create table items (name text)")
+            db.executemany("insert into items values (?)", [("apple",), ("pear",)])
+            try:
+                rows = db.execute(f"select name from items where name = '{q}'").fetchall()
+            except sqlite3.Error:
+                return self.answer(500, "error")
+            return self.answer(200, "<ul>" + "".join(f"<li>{escape(r[0])}</li>" for r in rows) + "</ul>")
+        if url.path == "/echo":
+            return self.answer(200, f"<html><body><p>You searched for {q}</p></body></html>")
+        if url.path == "/page":
+            return self.answer(200, "<html><body><script>localStorage.setItem('auth', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlc2lnbmF0dXJl');"
+                                    "alert('dast-xss')</script><img src='http://outside.example/x.png'></body></html>",
+                               extra=[("Set-Cookie", "sid=abc; Path=/")])
+        if url.path == "/me":
+            value = self.headers.get("Authorization", "")[len("Bearer "):]
+            try:
+                head, body, signature = value.split(".")
+                header = json.loads(base64.urlsafe_b64decode(head + "=" * (-len(head) % 4)))
+                good = header["alg"].lower() == "none" or hmac.compare_digest(
+                    b64(hmac.new(b"secret", f"{head}.{body}".encode(), hashlib.sha256).digest()), signature)
+            except ValueError:
+                good = False
+            return self.answer(200 if good else 401, "{}", "application/json")
+        self.answer(404, "none")
 
 
 def probe(*args, env=None):
@@ -101,6 +163,57 @@ class ProbeTest(unittest.TestCase):
         self.assertIn("GET /items/{id}", {operation for row in summary["found"] if row["code"] == "ST101" for operation in row["operations"]})
         self.assertNotIn(token, json.dumps(summary))
         self.assertEqual(summary["phases"]["stateful"], "skip")
+
+
+class AttackProbeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Vulnerable)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.origin = f"http://127.0.0.1:{cls.server.server_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        self.out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.out)
+
+    def test_an_attack_on_a_write_needs_the_flag(self):
+        code, said = probe("sql", self.origin, "--path", "/search", "--method", "POST", "--data", "q=a", "--out", self.out)
+        self.assertEqual(code, 2)
+        self.assertIn("--allow-writes", said)
+
+    @unittest.skipUnless(shutil.which("sqlmap"), "sqlmap not installed")
+    def test_sqlmap_finds_the_query_built_from_text(self):
+        code, summary = probe("sql", self.origin, "--path", "/search?q=apple", "--out", self.out, "--seconds", "300")
+        self.assertEqual(code, 0, summary)
+        self.assertIn("q", {row["parameter"] for row in summary["found"]})
+
+    @unittest.skipUnless(shutil.which("dalfox"), "dalfox not installed")
+    def test_dalfox_finds_the_reflected_parameter(self):
+        code, summary = probe("xss", self.origin, "--path", "/echo?q=a", "--out", self.out, "--seconds", "120")
+        self.assertEqual(code, 0, summary)
+        self.assertTrue(summary["found"], summary)
+
+    @unittest.skipUnless(shutil.which("uv"), "uv not installed")
+    def test_the_browser_sees_the_script_run_and_the_page_call_out(self):
+        code, summary = probe("browser", self.origin, "--path", "/page", "--out", self.out, "--seconds", "120")
+        self.assertEqual(code, 0, summary)
+        self.assertIn({"page": "/page", "kind": "alert", "marker": True}, summary["found"])
+        self.assertIn({"outside": "outside.example"}, summary["found"])
+        self.assertIn({"name": "sid", "httpOnly": False, "secure": False, "sameSite": "Lax"}, summary["cookies"])
+        self.assertEqual(summary["token_storage"], [{"store": "local", "key": "auth"}])
+
+    def test_a_verifier_that_trusts_the_alg_and_a_common_key_is_named(self):
+        code, summary = probe("jwt", self.origin, "--path", "/me", "--as", "user", "Authorization", "DAST_PROBE_JWT", "--out", self.out,
+                              env={"DAST_PROBE_JWT": "Bearer " + token({"sub": "1"})})
+        self.assertEqual(code, 0, summary)
+        accepted = {row["variant"] for row in summary["found"]}
+        self.assertTrue({"weak-signing-key", "alg-none", "forged-with-weak-key", "expired"} <= accepted, accepted)
+        self.assertNotIn("signature-altered", accepted)
+        self.assertNotIn("secret", json.dumps(summary).replace("secret\"", ""))
 
 
 if __name__ == "__main__":

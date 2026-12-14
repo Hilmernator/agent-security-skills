@@ -66,7 +66,7 @@ Measured on 2026-12-14 on macOS with Homebrew's OpenJDK 21 against the collectio
 
 ## Probes
 
-`scripts/probe.py` drives three tools, each installed once with Homebrew and each MIT-licensed: `brew install ffuf nuclei schemathesis`, then `nuclei -update-templates` once to fetch the community templates into `~/nuclei-templates`. Versions run when this was written: ffuf 2.3.0, nuclei 3.11.1 with templates 10.5.4, Schemathesis 4.35.3.
+`scripts/probe.py` drives tools installed once with Homebrew: `brew install ffuf nuclei schemathesis sqlmap dalfox uv`, then `nuclei -update-templates` once to fetch the community templates into `~/nuclei-templates`, and `uv run --no-project --with playwright==1.66.0 playwright install --only-shell chromium` once for the browser. Licences: ffuf, nuclei, Schemathesis and dalfox MIT, Playwright Apache-2.0, sqlmap GPL-2.0-or-later (run as a separate program, never copied into this repository). Versions run when this was written: ffuf 2.3.0, nuclei 3.11.1 with templates 10.5.4, Schemathesis 4.35.3, sqlmap 1.10.12, dalfox 3.3.0, Playwright 1.66.0.
 
 What each probe is held to, in the script and not by instruction:
 
@@ -75,6 +75,10 @@ What each probe is held to, in the script and not by instruction:
 - ffuf: the skill's own list `scripts/paths.txt`, 50 requests a second, 5 threads, calibrated against the app's answer to a made-up path so a catch-all page does not count, 404 filtered.
 - nuclei: http templates only, no out-of-band service (`-ni`), no update check, templates tagged `dos` left out, 50 requests a second, no request or response bodies in its output.
 - Schemathesis: 1200 requests a minute, 2 workers, no redirects followed, `GET` only without `--allow-writes`; the checks that only compare answers to the description's shapes are left out. Identities come from `DAST_` variables, are written into the run's private folder for the tool and are never printed.
+- sqlmap: level 2, risk 1 (no payload that may change data), 2 threads, the request given and nothing it crawls; `--allow-writes` for any method but `GET`.
+- dalfox: no blind callback, no remote payload or word lists, no outside scripts fetched, 50 requests a second; `--allow-writes` for any method but `GET`.
+- browser: Playwright's headless Chromium; every request to another origin is aborted and only its host recorded; dialogs are dismissed; at most 50 pages; no text of a page is returned.
+- jwt: at most a dozen requests, all to the one path given; the signing key it may find is never printed.
 - Output: raw files in `<run>/private/`, a summary without bodies printed and saved as `summary.json`; the `DAST_` variables are removed from the tool's environment.
 
 ## License boundary
