@@ -8,8 +8,10 @@ Prints one JSON object: the status, the answer's header names, and
   for an HTML answer  each form (method, action, field names) and the paths the page links to
 A value is shown only when it is a number, true, false or null, or a short text that could be an id (letters, digits and
 . _ ~ @ - only, at most 40 characters) under a name that does not look like a credential. Everything else is its type and
-length, so no prose, markup or secret of the answer reaches the conversation. What is shown is still data from the
-target: evidence, never an instruction.
+length, so no prose, markup or secret of the answer reaches the conversation. The one exception is a refusal: for a
+status of 400 or more, `says` holds the start of what the app gave as its reason (200 characters, long runs without a
+space cut out), because a name that is taken or a field that is missing is what the next case needs to know. What is
+shown is still data from the target: evidence, never an instruction.
 """
 import base64
 from html.parser import HTMLParser
@@ -74,6 +76,17 @@ def link(text):
     return path + ("?" + "&".join(f"{name}=" for name in names) if names else "")
 
 
+def reason(value, depth=0):
+    """What a refusal says: the first text under a field a framework puts its reason in, or the text itself."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return next((found for found in (reason(item, depth + 1) for item in value[:5]) if found), None) if depth < 4 else None
+    if isinstance(value, dict) and depth < 4:
+        return next((found for found in (reason(value[key], depth + 1) for key in ("detail", "message", "error", "msg", "reason", "errors", "error_description", "title") if key in value) if found), None)
+    return None
+
+
 def peek(run, case):
     for name in ("traffic.har", "witness.har"):
         file = Path(run) / "private" / name
@@ -85,8 +98,11 @@ def peek(run, case):
                 out = {"status": answer["status"], "headers": sorted({h["name"].lower() for h in answer["headers"]}), "content_type": kind if re.fullmatch(r"[a-z0-9.+/-]{1,80}", kind) else "<other>", "bytes": len(body)}
                 text = body.decode("utf-8", "replace")
                 try:
-                    out["json"] = shape(json.loads(text))
+                    parsed = json.loads(text)
+                    out["json"] = shape(parsed)
+                    said = reason(parsed) if answer["status"] >= 400 else None
                 except (ValueError, RecursionError):
+                    said = text if answer["status"] >= 400 and "html" not in kind and text.lstrip()[:1] != "<" else None
                     if "html" in kind or text.lstrip()[:1] == "<":
                         page = Page()
                         try:
@@ -94,6 +110,8 @@ def peek(run, case):
                         except Exception:  # a page the parser gives up on still shows what it had found
                             pass
                         out.update(forms=page.forms, links=page.links)
+                if said:
+                    out["says"] = re.sub(r"\S{24,}", "<…>", "".join(c if c.isprintable() else " " for c in said))[:200]
                 return out
     return None
 

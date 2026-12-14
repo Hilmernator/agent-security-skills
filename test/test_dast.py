@@ -1098,6 +1098,9 @@ class DastTests(unittest.TestCase):
             server.fixed = True  # every answer is a refusal now: none accepted
             rows, _ = dast.capture(plan, writes=True)
             self.assertEqual((rows[1]["state"], rows[1]["answers"]), ("pass", {"403": 5}))
+            dast.validate_plan({"target": target, "cases": [{"id": "trigger", "path": "/run", "method": "POST", "json": {}, "expect_status": [200]}]}, writes=True)
+            with self.assertRaises(ValueError):
+                dast.validate_plan({"target": target, "cases": [{"id": "trigger", "path": "/run", "method": "POST", "form": {}, "expect_status": [200]}]}, writes=True)
             for change in (lambda c: c.update(parallel=11), lambda c: c.update(parallel=1), lambda c: c.update(at_most=5), lambda c: c.update(expect_text=["x"]),
                            lambda c: c.update(take={"v": ["title"]})):
                 bad = json.loads(json.dumps(plan))
@@ -1185,6 +1188,16 @@ class DastTests(unittest.TestCase):
         for hidden in ("secret", "canary", "other.example", "instructions"):
             self.assertNotIn(hidden, shown.stdout + json.dumps(peek.peek(directory, "doc")))
         self.assertEqual(subprocess.run([sys.executable, str(SCRIPT.with_name("peek.py")), str(directory), "absent"], capture_output=True).returncode, 2)
+        # A refusal says why, in the framework's own field, without a long run that could be a token.
+        answers["/api/doc"] = ("application/json", json.dumps({"detail": {"message": "Username already taken: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "exception": "x"}}))
+
+        class Refusal(Page):
+            def send_response(self, code, message=None):
+                super().send_response(409, message)
+        _, target = self.server(Refusal)
+        with patch.object(dast, "INTERVAL", 0):
+            directory, _ = dast.run({"target": target, "cases": [{"id": "register", "path": "/api/doc", "expect_status": [201]}]}, out=where)
+        self.assertEqual(peek.peek(directory, "register")["says"], "Username already taken: <…>")
 
     def test_tampered_archive_stops_before_target_requests(self):
         with patch.object(dast, "digest", return_value="bad"), patch.object(dast, "capture") as capture:

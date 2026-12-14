@@ -432,9 +432,10 @@ def check_plan(plan, writes, remote, policy, absent, seen):
             raise ValueError("State-changing cases run only with --allow-writes")
         whole_list = isinstance(case.get("json"), list) and bool(case["json"]) and "json_env" not in case  # a bulk route's body
         for field in ("json", "json_env", "form", "form_env", "multipart"):
-            if field in case and not (field == "json" and whole_list and method != "GET") and (
+            # An empty JSON object is a body some routes take (a trigger, an action with defaults); an empty form or list is a mistake.
+            if field in case and not (field == "json" and method != "GET" and (whole_list or case[field] == {})) and (
                     method == "GET" or not isinstance(case[field], dict) or not case[field] or any(not isinstance(key, str) for key in case[field])):
-                raise ValueError("json, form and multipart bodies must be nonempty objects on a state-changing case; json may also be a nonempty list, without json_env")
+                raise ValueError("json, form and multipart bodies must be objects on a state-changing case, nonempty but for json; json may also be a nonempty list, without json_env")
         if sum(bool(group & case.keys()) for group in ({"json", "json_env"}, {"form", "form_env"}, {"multipart"})) > 1:
             raise ValueError("A case sends one kind of body: json, form or multipart")
         if any(not PART.fullmatch(key) for field in ("form", "form_env", "multipart") for key in case.get(field, {})) or any(
