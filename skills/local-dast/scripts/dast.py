@@ -40,7 +40,7 @@ RUN_SECONDS, REQUEST_SECONDS, INTERVAL = 60, 5, 0.5
 LABEL = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
 NAME = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
 # A taken value fills one path segment: no slash, no leading dot, nothing a URL reads as structure. Long enough for a JWT.
-TAKEN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~-]{0,4095}\Z")
+TAKEN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~@-]{0,4095}\Z")  # @ for an address; it ends no path segment
 REFERENCE = re.compile(r"\{([^{}]*)\}")
 WHOLE = re.compile(r"\{([a-z][a-z0-9_]{0,31})\}\Z")  # a value that is one {name} and nothing else
 # Where a whole value may be a {name}. In the first two the taken value keeps its type; in the rest it is sent or compared as text.
@@ -99,6 +99,8 @@ def sent_body(case, absent=None):
         return (body + f"--{boundary}--\r\n").encode(), f"multipart/form-data; boundary={boundary}"
     if "json" not in case and "json_env" not in case:
         return None, None
+    if isinstance(case.get("json"), list):
+        return json.dumps(case["json"], allow_nan=False).encode(), "application/json"
     data = dict(case.get("json", {}))
     data.update({key: env_value(variable, absent) for key, variable in case.get("json_env", {}).items()})
     return json.dumps(data, allow_nan=False).encode(), "application/json"
@@ -378,9 +380,11 @@ def check_plan(plan, writes, remote, policy, absent, seen):
             raise ValueError("method must be GET, POST, PUT, PATCH or DELETE")
         if changes_state(case) and not writes:
             raise ValueError("State-changing cases run only with --allow-writes")
+        whole_list = isinstance(case.get("json"), list) and bool(case["json"]) and "json_env" not in case  # a bulk route's body
         for field in ("json", "json_env", "form", "form_env", "multipart"):
-            if field in case and (method == "GET" or not isinstance(case[field], dict) or not case[field] or any(not isinstance(key, str) for key in case[field])):
-                raise ValueError("json, form and multipart bodies must be nonempty objects on a state-changing case")
+            if field in case and not (field == "json" and whole_list and method != "GET") and (
+                    method == "GET" or not isinstance(case[field], dict) or not case[field] or any(not isinstance(key, str) for key in case[field])):
+                raise ValueError("json, form and multipart bodies must be nonempty objects on a state-changing case; json may also be a nonempty list, without json_env")
         if sum(bool(group & case.keys()) for group in ({"json", "json_env"}, {"form", "form_env"}, {"multipart"})) > 1:
             raise ValueError("A case sends one kind of body: json, form or multipart")
         if any(not PART.fullmatch(key) for field in ("form", "form_env", "multipart") for key in case.get(field, {})) or any(

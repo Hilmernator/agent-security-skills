@@ -73,7 +73,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         denied = self.server.fixed and user != "owner"
-        data = json.dumps({"error": "denied"} if denied else {"changed_by": user, "title": sent.get("title", "")}).encode()
+        title = sent.get("title", "") if isinstance(sent, dict) else ""
+        data = json.dumps({"error": "denied"} if denied else {"changed_by": user, "title": title}).encode()
         self.send_response(403 if denied else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -526,6 +527,24 @@ class DastTests(unittest.TestCase):
             self.assertIn("{who}", (directory / "private/plan.json").read_text())
         # A JSON value that is one {name} and nothing else keeps the type the answer gave it.
         self.assertEqual(dast.filled({"path": "/n/{n}", "json": {"BasketId": "{n}"}}, {"n": 7}), {"path": "/n/7", "json": {"BasketId": 7}})
+
+    def test_a_json_body_may_be_a_list_and_a_taken_value_may_hold_an_at_sign(self):
+        server, target = self.server()
+        plan = {"target": target, "cases": [
+            {"id": "owner-reads", "path": "/object", "headers_env": {"Authorization": "DAST_OWNER_AUTH"}, "expect_status": [200], "take": {"who": ["id"]}},
+            {"id": "peer-reads-it", "path": "/objects/{who}", "expect_status": [200]},
+            {"id": "peer-updates-many", "path": "/objects", "method": "PUT", "json": [{"id": "{who}", "group": "synthetic-other-group"}], "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0), patch.dict(os.environ, {"DAST_OWNER_AUTH": "owner@test.invalid"}):
+            rows, har = dast.capture(plan, writes=True)
+        self.assertEqual([row["state"] for row in rows], ["pass", "pass", "pass"])
+        self.assertEqual(server.paths, ["/object", "/objects/owner@test.invalid"])
+        self.assertEqual(json.loads(har["log"]["entries"][2]["request"]["postData"]["text"]), [{"id": "owner@test.invalid", "group": "synthetic-other-group"}])
+        # A list body is whole in the plan: it is never empty, and no field of it comes from the environment.
+        for change in (lambda c: c.update(json=[]), lambda c: c.update(json="text"), lambda c: c.update(json_env={"password": "DAST_OWNER_AUTH"})):
+            bad = json.loads(json.dumps(plan))
+            change(bad["cases"][2])
+            with self.assertRaises(ValueError):
+                dast.validate_plan(bad, writes=True)
 
     def test_a_value_that_is_absent_or_unsafe_is_not_taken_and_the_cases_that_need_it_do_not_run(self):
         server, target = self.server()

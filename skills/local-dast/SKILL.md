@@ -45,7 +45,7 @@ Write a short `context.md` in a private temporary directory: app purpose, source
 
 If the repository has a `security/` folder from security-gap-analysis, start from it: `security/profile.md` is this map already, and the rows of kind `route` and `listen` in `security/inventory.csv` list the handlers with file and line. Check both against the code before you rely on them; they are as old as their last update. Its `## Access policy` section, when there is one, is the oracle for step 4: note whether it says `Status: PROPOSED` or `confirmed by owner on <date>`. When there is no Access policy, the oracle is what the code, its docstrings and its documentation say a caller may do; collect the rules that are only implied or look doubtful, and put them to the user as questions in the delivery.
 
-End `context.md` with a **Routes** list: each route the running instance serves, its method, who may call it according to the code, and whether a case will exercise it. Step 6 reports the routes without a case as coverage gaps, so a route left off the list reads as tested.
+End `context.md` with a **Routes** list: each route the running instance serves, its method, who may call it according to the code, and whether a case will exercise it. A route that reads or changes data someone owns gets a case; a route is left without one only for a reason written beside it (it needs a service that is not running, it would send something outside the instance). "Out of time" and "the plan was full" are not reasons. Step 6 reports the routes without a case as coverage gaps, so a route left off the list reads as tested.
 
 Take the list from the framework's own route table rather than from reading files (Flask's `app.url_map`, Express's router stack, `rails routes`), run with the app's code in the disposable copy; a blueprint or router that registers no route is one line saying so.
 
@@ -61,7 +61,9 @@ When `security/profile.md` has an Access policy, plan it as [Access policy cases
 
 State-changing cases (`POST`, `PUT`, `PATCH`, `DELETE`) run only when the runner gets `--allow-writes`. Give it only for the disposable instance of step 1, with step 1's Done-when met, or in remote mode for an environment whose data the user has said may be changed. A `POST` that only asks an MCP endpoint what it offers counts as a read; [the plan reference](references/plan.md) names which. A write changes the instance's data, so order the cases so that each finds the state it expects, and reset the fixtures before another run.
 
-Done when each route marked for testing on the Routes list has at least one case, each denied case depends on a control that proves the object exists and the identity is the one intended, and each pair of the Access policy has its case.
+One plan holds 50 requests, so an app with more routes than that needs several: write one plan per group of routes (per resource, per role), each with its own logins, run them one after another into the same `--out` folder, and go on until the Routes list has no route that is waiting for a plan. Listing the untested groups is not a substitute for testing them.
+
+Done when each route marked for testing on the Routes list has at least one case in some plan, each denied case depends on a control that proves the object exists and the identity is the one intended, and each pair of the Access policy has its case.
 
 ## 5. Run
 
