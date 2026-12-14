@@ -74,13 +74,23 @@ class CheckTable(unittest.TestCase):
         self.assertNotIn("tests/", out)
         self.assertIn("is_sys_admin: 1 of", out)
 
-    def test_paths_narrow_the_table_and_a_check_is_required(self):
+    def test_paths_narrow_the_table(self):
         root = tree({"a/x.py": "def one():\n    guard()\n", "b/y.py": "def two():\n    pass\n"})
         out = self.run_checks(root, "a", "--check", "guard")
         self.assertIn("a/x.py:1", out)
         self.assertNotIn("b/y.py", out)
-        failed = subprocess.run([sys.executable, str(SCRIPTS / "checks.py"), str(root)], capture_output=True, text=True)
-        self.assertEqual(failed.returncode, 2)
+
+    def test_without_a_named_check_the_project_s_own_are_found(self):
+        """A reviewer skipped the table when it had to name the checks first; the script now finds them."""
+        root = tree({"src/handlers/pages.rs": (
+            "pub async fn models(jwt: Jwt) {\n    let rbac = load(&jwt);\n    if !rbac.is_sys_admin { return; }\n}\n"
+            "pub async fn providers(jwt: Jwt) {\n    let rbac = load(&jwt);\n    if !rbac.is_sys_admin { return; }\n}\n"
+            "pub async fn limits(jwt: Jwt) {\n    let rbac = load(&jwt);\n    if !rbac.is_sys_admin { return; }\n}\n"
+            "pub async fn prompt(jwt: Jwt) {\n    let rbac = load(&jwt);\n    render()\n}\n")})
+        out = self.run_checks(root)
+        self.assertRegex(out, r"(?m)^checks found: .*is_sys_admin")
+        self.assertRegex(out, r"(?m)^src/handlers/pages\.rs:1\s+models\s+.*is_sys_admin")
+        self.assertRegex(out, r"(?m)^src/handlers/pages\.rs:13\s+prompt\s+(?!.*is_sys_admin)")
 
 
 class UnrecordedLeads(unittest.TestCase):
@@ -101,6 +111,7 @@ class UnrecordedLeads(unittest.TestCase):
         (folder / "leads-web.json").write_text(json.dumps([
             {"title": "Insert links a new subject to an existing account", "path": "db/users.sql", "line": 10, "disposition": "needs-review"},
             {"title": "Users are looked up with LIKE", "path": "db/users.sql", "line": 62, "disposition": "needs-review"},
+            {"title": "Insert links a new subject to an existing account by email", "path": "db/users.sql", "line": 30, "disposition": "likely"},
             {"title": "MD5 names a file", "path": "app/export.py", "line": 5, "disposition": "false-positive"},
             {"id": "SAST-0004", "path": "app/x.py", "line": 1, "disposition": "likely"}]))  # a scanner ID is counted as unreviewed, not here
         (folder / "leads-broken.json").write_text("{not json")

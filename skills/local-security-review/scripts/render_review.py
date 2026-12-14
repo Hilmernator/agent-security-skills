@@ -16,6 +16,7 @@ import argparse
 from collections import Counter
 import html
 import json
+import re
 from pathlib import Path
 import tempfile
 
@@ -259,11 +260,15 @@ def merge(report, assessments, groups=None, hunted=None, proofs=None):
                         "false_positive_scanner_findings": counts.get("false-positive", 0)}}
 
 
+LEAD_STOP = set("that this with from into without when which have does not for are its can their they them than then also only each other every where what while user users any all the and".split())
+
+
 def unrecorded_leads(folder, review):
     """Leads in the subagents' leads-*.json that reached no finding: (leads, lead files that could not be read).
 
-    A lead is recorded when it carries the ID of a finding, or when a finding or an assessment's evidence is in the same
-    file within a few lines of it. A lead its subagent dismissed is left out. What is listed was handed back by a
+    A lead is recorded when it carries the ID of a finding, when a finding or an assessment's evidence is in the same
+    file within a few lines of it, or when a finding in that file says the same (at least 40 % of the lead's title words
+    are in the finding's title or evidence: subagents and the reviewer cite different lines of one function). A lead its subagent dismissed is left out. What is listed was handed back by a
     subagent and is in no later file, so nobody decided it."""
     known = {row["scanner_finding"]["id"] for row in review["findings"]}
     places = [(row["scanner_finding"]["path"], row["scanner_finding"].get("line") or 0) for row in review["findings"]
@@ -272,9 +277,17 @@ def unrecorded_leads(folder, review):
 
     def clean(path):
         return str(path).replace("\\", "/").removeprefix("./")
-    by_path = {}
+    by_path, said = {}, {}
     for path, line in places:
         by_path.setdefault(clean(path), []).append(line)
+
+    def words(text):
+        return set(re.findall(r"[a-z_][a-z0-9_]{3,}", str(text).lower())) - LEAD_STOP
+    for row in review["findings"]:
+        finding = row["scanner_finding"]
+        if finding["id"].startswith("AGENT-") or row["assessment"]["disposition"] != "unreviewed":
+            said.setdefault(clean(finding["path"]), []).append(
+                words(finding.get("title") or finding["rule"]) | words(row["assessment"].get("evidence", "")))
     leads, unreadable = [], []
     for file in sorted(folder.glob("leads-*.json")):
         try:
@@ -290,7 +303,9 @@ def unrecorded_leads(folder, review):
             if disposition == "false-positive" or item.get("id") in known:
                 continue
             first, last = item["line"] - 3, (item.get("end_line") if type(item.get("end_line")) is int else item["line"]) + 3
-            if not any(first <= line <= last for line in by_path.get(clean(item["path"]), [])):
+            title = words(item.get("title", ""))
+            if not any(first <= line <= last for line in by_path.get(clean(item["path"]), [])) and not any(
+                    title and len(title & other) >= 0.4 * len(title) for other in said.get(clean(item["path"]), [])):
                 leads.append({"path": clean(item["path"]), "line": item["line"], "disposition": disposition, "file": file.name,
                               "title": str(item.get("title") or item.get("id") or "no title")[:300]})
     return leads, unreadable
