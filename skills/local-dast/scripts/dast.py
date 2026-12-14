@@ -323,7 +323,7 @@ def expected(policy, case):
 
 def expanded(plan):
     """The plan with every `denied_to` written out: after a read that passed, the same read as each other identity, which must be
-    refused and must not show what the first answer was required to show. A plan without `denied_to` comes back as it is."""
+    refused and must not show what the first answer was required to show. A read may be a GET, or a POST where the API reads that way. A plan without `denied_to` comes back as it is."""
     if not isinstance(plan, dict) or not isinstance(plan.get("cases"), list):
         return plan
     if isinstance(plan.get("headers"), dict) and plan["headers"] and all(isinstance(key, str) for key in plan["headers"]):
@@ -341,15 +341,15 @@ def expanded(plan):
             cases.append(case)
         else:
             who, statuses, label = case.get("denied_to"), case.get("denied_status", DENIED), case.get("id")
-            if (case.get("method", "GET") != "GET" or not isinstance(who, list) or not 1 <= len(who) <= 4 or len(set(map(str, who))) != len(who)
+            if (case.get("method", "GET") not in ("GET", "POST") or not isinstance(who, list) or not 1 <= len(who) <= 4 or len(set(map(str, who))) != len(who)
                     or any(name != "anonymous" and name not in sessions - {case.get("session")} for name in who) or "witness" in case
                     or ("anonymous" in who and "session" not in case and "headers_env" not in case) or not isinstance(label, str)):
-                raise PlanError(f"Case {len(cases) + 1}: denied_to lists 1 to 4 other identities for a GET, each `anonymous` or the session of a preceding case")
+                raise PlanError(f"Case {len(cases) + 1}: denied_to lists 1 to 4 other identities for a GET or a POST that reads, each `anonymous` or the session of a preceding case")
             control = {key: value for key, value in case.items() if key not in ("denied_to", "denied_status")}
             cases.append(control)
             for name in who:
                 twin = {"id": f"{label}-as-{name}", "path": case.get("path"), "requires": [label], "expect_status": statuses,
-                        **({"headers": case["headers"]} if "headers" in case else {}), **({"session": name} if name != "anonymous" else {}),
+                        **{field: case[field] for field in ("method", "headers", "json", "form", "timeout") if field in case}, **({"session": name} if name != "anonymous" else {}),
                         **{forbid: case[expect] for expect, forbid in (("expect_text", "forbid_text"), ("expect_canary", "forbid_canary")) if expect in case}}
                 cases.append(twin)
         if isinstance(case, dict) and isinstance(case.get("session"), str):

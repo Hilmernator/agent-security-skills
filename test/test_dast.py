@@ -1164,6 +1164,16 @@ class DastTests(unittest.TestCase):
         self.assertEqual(result, {"routes": 6, "covered": 3, "excused": 1, "missing": ["DELETE /api/docs/{id}", "GET /api/admin"],
                                   "one_identity": ["GET /api/users/:user/notes"], "not_a_route": ["stray"], "never_worked": []})
         # A case with a made-up id that is refused shows nothing: the route has to work once, for an object that exists.
+        # An API that reads with a POST and an id in the body: the replay carries the method and the body, and the route says it names an object.
+        reads = dast.expanded({"target": target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "peer", "json": {"user": "peer"}, "expect_status": [200]},
+            {"id": "info", "method": "POST", "path": "/api/docs.info", "headers_env": {"Authorization": "DAST_OWNER_AUTH"}, "json": {"id": "doc-1"},
+             "expect_status": [200], "expect_text": ["synthetic"], "denied_to": ["peer"]}]})["cases"]
+        self.assertEqual(reads[2], {"id": "info-as-peer", "path": "/api/docs.info", "requires": ["info"], "expect_status": [401, 403, 404], "method": "POST",
+                                    "json": {"id": "doc-1"}, "session": "peer", "forbid_text": ["synthetic"]})
+        rpc = [{"method": "POST", "path": "/api/docs.info", "object": True}, {"method": "POST", "path": "/api/docs.list"}]
+        asked = [("POST", "/api/docs.info", "owner", "info", False), ("POST", "/api/docs.list", "owner", "list", False)]
+        self.assertEqual([coverage.coverage(rpc, asked)[name] for name in ("one_identity", "never_worked")], [["POST /api/docs.info"], ["POST /api/docs.info"]])
         refused = [(method, path, who, label, False) for method, path, who, label, _ in coverage.ran_cases(where)]
         self.assertEqual(coverage.coverage(routes, refused)["never_worked"], ["GET /api/docs/{id}", "GET /api/users/:user/notes"])
         routes[2]["one_identity"] = "the caller's own notes whatever the segment says"

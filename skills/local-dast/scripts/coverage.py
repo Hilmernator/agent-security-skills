@@ -6,6 +6,7 @@
 routes.json is the Routes list of step 3, one object per route the instance serves:
 
   [{"method": "GET", "path": "/api/docs/{id}"},
+   {"method": "POST", "path": "/api/docs.info", "object": true},
    {"method": "POST", "path": "/api/import", "why_not": "needs the billing service, which the disposable copy does not run"},
    {"method": "GET", "path": "/api/me/{section}", "one_identity": "always the caller's own record; the segment is a tab name"}]
 
@@ -13,7 +14,8 @@ The out folder is the one given to `dast.py --out`; every run directory in it co
 ran (it got an answer) and its method and path fit the route. Prints one JSON object:
 
   missing         routes with no case that ran and no `why_not`
-  one_identity    routes that name an object ({...}, :name or <name> in the path) and were sent by one identity only, with
+  one_identity    routes that name an object ({...}, :name or <name> in the path, or `"object": true` for an id that
+                  travels in the body or the query string) and were sent by one identity only, with
                   no `one_identity` saying why that is enough: nobody asked whether a second user gets the same object
   never_worked    routes that name an object where no case passed with a success status (2xx or 3xx): nobody showed
                   that the route works for an object that exists, so a refusal there proves nothing. A case sent with a
@@ -97,6 +99,11 @@ def ran_cases(out):
                 yield case.get("method", "GET"), re.sub(r"\{[a-z][a-z0-9_]*\}", "x", case["path"].split("?")[0]), identity(case), case["id"], worked
 
 
+def named(route):
+    """Whether the route names an object: in its path, or (said by `object`) in its body or query string."""
+    return bool(PARAMETER.search(route["path"]) or route.get("object"))
+
+
 def coverage(routes, cases):
     shaped = [(route, *pattern(route["path"])) for route in routes]
     seen, stray, works = {index: set() for index in range(len(routes))}, set(), set()
@@ -111,11 +118,11 @@ def coverage(routes, cases):
     name = lambda route: f"{route['method'].upper()} {route['path']}"
     missing = [name(route) for index, route in enumerate(routes) if not seen[index] and not route.get("why_not")]
     alone = [name(route) for index, route in enumerate(routes)
-             if len(seen[index]) == 1 and PARAMETER.search(route["path"]) and not route.get("one_identity")]
+             if len(seen[index]) == 1 and named(route) and not route.get("one_identity")]
     return {"routes": len(routes), "covered": sum(bool(who) for who in seen.values()),
             "excused": sum(not seen[index] and bool(route.get("why_not")) for index, route in enumerate(routes)),
             "missing": missing, "one_identity": alone, "not_a_route": sorted(stray),
-            "never_worked": [name(route) for index, route in enumerate(routes) if seen[index] and index not in works and PARAMETER.search(route["path"])]}
+            "never_worked": [name(route) for index, route in enumerate(routes) if seen[index] and index not in works and named(route)]}
 
 
 def questions(answers, ran):
