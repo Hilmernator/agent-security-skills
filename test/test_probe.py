@@ -189,7 +189,7 @@ class AttackProbeTest(unittest.TestCase):
     def test_sqlmap_finds_the_query_built_from_text(self):
         code, summary = probe("sql", self.origin, "--path", "/search?q=apple", "--out", self.out, "--seconds", "300")
         self.assertEqual(code, 0, summary)
-        self.assertIn("q", {row["parameter"] for row in summary["found"]})
+        self.assertIn("Parameter: q (GET)", "".join(summary["found"]))
 
     @unittest.skipUnless(shutil.which("dalfox"), "dalfox not installed")
     def test_dalfox_finds_the_reflected_parameter(self):

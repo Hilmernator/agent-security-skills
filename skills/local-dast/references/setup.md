@@ -66,7 +66,7 @@ Measured on 2026-12-14 on macOS with Homebrew's OpenJDK 21 against the collectio
 
 ## Probes
 
-`scripts/probe.py` drives tools installed once with Homebrew: `brew install ffuf nuclei schemathesis sqlmap dalfox uv`, then `nuclei -update-templates` once to fetch the community templates into `~/nuclei-templates`, and `uv run --no-project --with playwright==1.66.0 playwright install --only-shell chromium` once for the browser. Licences: ffuf, nuclei, Schemathesis and dalfox MIT, Playwright Apache-2.0, sqlmap GPL-2.0-or-later (run as a separate program, never copied into this repository). Versions run when this was written: ffuf 2.3.0, nuclei 3.11.1 with templates 10.5.4, Schemathesis 4.35.3, sqlmap 1.10.12, dalfox 3.3.0, Playwright 1.66.0.
+`scripts/probe.py` drives tools installed once with Homebrew: `brew install ffuf nuclei schemathesis sqlmap dalfox uv`, then `nuclei -update-templates` once to fetch the community templates into `~/nuclei-templates`, and `uv run --no-project --with playwright==1.66.0 playwright install --only-shell chromium` once for the browser. Licences: ffuf, nuclei, Schemathesis and dalfox MIT, Playwright Apache-2.0, sqlmap GPL-2.0-or-later with its authors' clarification that a program which runs sqlmap and parses its results is a derived work: `probe.py` therefore never parses what sqlmap writes and passes its log on as it is, and sqlmap is never copied into this repository. Versions run when this was written: ffuf 2.3.0, nuclei 3.11.1 with templates 10.5.4, Schemathesis 4.35.3, sqlmap 1.10.12, dalfox 3.3.0, Playwright 1.66.0.
 
 What each probe is held to, in the script and not by instruction:
 

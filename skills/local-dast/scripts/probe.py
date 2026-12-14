@@ -119,17 +119,10 @@ def sql(origin, private, who, seconds, writes, path, data, method):
     for _, header, value in who[:1]:
         argv += ["-H", f"{header}: {value}"]
     status = call(argv, private, seconds)
-    found = []
-    for log in output.glob("*/log"):
-        for block in log.read_text(errors="replace").split("---"):
-            name = re.search(r"Parameter: (.+?) \((.+?)\)", block)
-            if name:
-                found.append({"parameter": name.group(1), "place": name.group(2),
-                              "techniques": re.findall(r"Type: (.+)", block), "dbms": None})
-        dbms = re.search(r"back-end DBMS: (.+)", log.read_text(errors="replace"))
-        for row in found:
-            row["dbms"] = dbms.group(1).strip() if dbms else None
-    return status, found
+    # sqlmap's licence counts a program that runs sqlmap and parses its results as a derived work of sqlmap (GPL), so this
+    # script does not read the log: it hands sqlmap's own log on as it is. Without --dump it names injection points and
+    # payloads, not data.
+    return status, [log.read_text(errors="replace") for log in output.glob("*/log")]
 
 
 def xss(origin, private, who, seconds, writes, path, data, method, view=None):
