@@ -46,6 +46,7 @@ QUESTIONS = {
     "field-not-yours": "a write that sets a field its caller may not set (a role, a flag, an owner)",
     "role-below": "a route meant for a role or permission, sent by the identity just below it",
     "more-than-allowed": "an answer that holds more of a record than its caller may see",
+    "after-change": "what a change takes away, asked again afterwards with what was held before: a deleted, archived or unpublished object, a revoked link or key, a removed member, a lowered role",
     "stored-markup": "stored text read back in a page the server renders and in a mail it sends",
     "query-text": "a sort, filter or search value, or a name a directory looks up, that reaches a query",
     "sign-in": "sign-in: an empty password, the same answer and time for an unknown account, the limit, the session after sign-out",
