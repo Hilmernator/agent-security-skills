@@ -50,7 +50,19 @@ Only these bundled add-ons are extracted into the ephemeral runtime:
 | exim | 0.16.0 |
 | reports | 0.43.0 |
 
-The archive pin also fixes the core JARs and these add-ons. Their upstream dependency manifests were inspected. Other add-ons, including OAST, active scan rules, browsers and crawlers, are not loaded. Updates and the API are disabled. ZAP's mandatory call-home module is loaded with `-silent`, disabling unsolicited requests including telemetry and update checks. The plan imports recorded HAR responses; it does not replay them or navigate URLs. This configuration is not an OS network sandbox. The collector is the only component intentionally making target requests.
+The archive pin also fixes the core JARs and these add-ons. Their upstream dependency manifests were inspected. Other add-ons, including OAST, active scan rules, browsers and crawlers, are not loaded in a run without `--active`. Updates and the API are disabled. ZAP's mandatory call-home module is loaded with `-silent`, disabling unsolicited requests including telemetry and update checks. The plan imports recorded HAR responses; it does not replay them or navigate URLs. This configuration is not an OS network sandbox. The collector is the only component intentionally making target requests.
+
+## Active-scan profile
+
+With `--active` three more add-ons of the same pinned archive are extracted: `ascanrules` 78, and what it declares as dependencies, `oast` 0.24.0 and `database` 0.9.0 (which bundles DataNucleus, Flyway, sqlite-jdbc, Jackson and the JDO and transaction APIs). No out-of-band service is configured, so no rule waits for a callback and nothing registers with a server on the internet.
+
+- **Target.** Loopback only: the runner refuses `--active` with `--remote`, without `--allow-writes` or without the archive. ZAP's scan context holds the URLs of the marked cases and excludes every other URL, so the sign-in and the unmarked cases are never attacked.
+- **Rules.** Path traversal (6), external redirect (20019), CRLF injection (40003), server-side include (40009), reflected and stored cross-site scripting (40012, 40014, 40016, 40017), SQL injection (40018, and by timing for MySQL 40019, PostgreSQL 40022 and SQLite 40024), XSLT (90017), code (90019), command (90020, 90037 by timing) and XPath injection (90021), XML external entities (90023) and template injection (90035, 90036), at medium strength and threshold. Every other rule is off: those whose payload names a host on the internet (remote file inclusion, Log4Shell and the other out-of-band checks), file and directory guessing, and buffer, format-string and entity-expansion attacks.
+- **Budget.** At most 10 marked cases, 5 minutes for the whole scan and 1 minute for one rule, two threads. The request count is not capped: a parameter costs about a hundred requests. A scan that ends at the time limit is reported as cut short.
+- **Credentials.** A marked request is sent with the headers and cookies it was recorded with, which are those of the test account of its case. Header and cookie values are not attacked.
+- **Output.** The same projection as for passive alerts: rule, severity, counts, cases and parameter names. Attack strings, evidence and response bodies stay in `private/`.
+
+Measured on 2026-12-14 on macOS with Homebrew's OpenJDK 21 against the collection's test server: ZAP raised reflected cross-site scripting on the marked case's parameter (query and JSON body), sent no request to the unmarked page or the sign-in, kept the case's session cookie on every request, and its log held no connection attempt to another host. This is ZAP's configuration, not an OS network sandbox. No run against a real application yet.
 
 ## License boundary
 

@@ -143,12 +143,12 @@ def main(argv):
         routes = json.loads(Path(argv[1]).read_text())
         if not isinstance(routes, list) or not routes or any(
                 not isinstance(route, dict) or not isinstance(route.get("method"), str) or not isinstance(route.get("path"), str)
-                or not route["path"].startswith("/") or set(route) - {"method", "path", "why_not", "one_identity", "who"} for route in routes):
+                or not route["path"].startswith("/") or set(route) - {"method", "path", "why_not", "one_identity", "who", "object"} for route in routes):
             raise ValueError
         cases = list(ran_cases(argv[2]))
         result = {**coverage(routes, cases), **questions(json.loads(Path(argv[3]).read_text()) if len(argv) == 4 else {}, {case[3] for case in cases})}
     except (OSError, ValueError, KeyError, TypeError):
-        print(json.dumps({"status": "unreadable", "error": "routes.json is a nonempty list of {method, path} with optional who, why_not and one_identity; questions.json maps a question to {cases} or {why_not}; the folder holds dast.py runs"}))
+        print(json.dumps({"status": "unreadable", "error": "routes.json is a nonempty list of {method, path} with optional who, object, why_not and one_identity; questions.json maps a question to {cases} or {why_not}; the folder holds dast.py runs"}))
         return 2
     print(json.dumps(result, indent=1))
     return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "never_worked", "unanswered", "unasked")) else 0

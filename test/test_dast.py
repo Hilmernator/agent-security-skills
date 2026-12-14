@@ -1,5 +1,6 @@
 """DAST scope, evidence projection and real synthetic HTTP behavior, on loopback and over TLS."""
 import hashlib
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
@@ -17,6 +18,7 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/local-dast/scripts/dast.py"
@@ -213,6 +215,27 @@ class Flow(BaseHTTPRequestHandler):
         self.server.writes.append((self.path, self.headers.get("Content-Type"), body))
         self.server.heads.append(dict(self.headers))
         self.answer(200, "{}")
+
+
+class Reflecting(BaseHTTPRequestHandler):
+    """A page that puts its query into HTML: unescaped at /search, escaped at /quiet."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        self.server.paths.append(url.path)
+        self.server.heads.append(self.headers.get("Cookie"))
+        said = (parse_qs(url.query).get("q") or [""])[0]
+        body = ("<html><body><p>Results for %s</p></body></html>" % (said if url.path == "/search" else escape(said))).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if url.path == "/login":
+            self.send_header("Set-Cookie", "sid=synthetic-session; Path=/")
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class DastTests(unittest.TestCase):
@@ -1172,6 +1195,9 @@ class DastTests(unittest.TestCase):
         self.assertEqual(reads[2], {"id": "info-as-peer", "path": "/api/docs.info", "requires": ["info"], "expect_status": [401, 403, 404], "method": "POST",
                                     "json": {"id": "doc-1"}, "session": "peer", "forbid_text": ["synthetic"]})
         rpc = [{"method": "POST", "path": "/api/docs.info", "object": True}, {"method": "POST", "path": "/api/docs.list"}]
+        (where / "rpc.json").write_text(json.dumps(rpc))  # the command reads the mark as well as the function does
+        told = subprocess.run([sys.executable, str(Path(coverage.__file__)), str(where / "rpc.json"), str(where)], capture_output=True, text=True)
+        self.assertEqual((told.returncode, json.loads(told.stdout)["missing"]), (1, ["POST /api/docs.info", "POST /api/docs.list"]), told.stdout)
         asked = [("POST", "/api/docs.info", "owner", "info", False), ("POST", "/api/docs.list", "owner", "list", False)]
         self.assertEqual([coverage.coverage(rpc, asked)[name] for name in ("one_identity", "never_worked")], [["POST /api/docs.info"], ["POST /api/docs.info"]])
         refused = [(method, path, who, label, False) for method, path, who, label, _ in coverage.ran_cases(where)]
@@ -1314,6 +1340,66 @@ class DastTests(unittest.TestCase):
         self.assertNotEqual(report["status"], "incomplete")
         self.assertTrue(any(finding["observed_cases"] for finding in report["findings"]), report)
         self.assertNotIn("canary", (directory / "report.json").read_text())
+
+    def scan_plan(self, target):
+        return {"target": target, "cases": [
+            {"id": "sign-in", "path": "/login?q=me", "session": "owner", "expect_status": [200]},
+            {"id": "search", "path": "/search?q=apple", "session": "owner", "expect_status": [200], "scan": True},
+            {"id": "quiet", "path": "/quiet?q=apple", "session": "owner", "expect_status": [200]}]}
+
+    def test_a_case_is_marked_for_the_active_scan_only_where_attacking_it_is_safe(self):
+        plan = self.scan_plan("http://127.0.0.1:48173")
+        dast.validate_plan(plan, True)
+        for change in (lambda p: p["cases"][1].update(scan="yes"), lambda p: p["cases"][0].update(scan=True),
+                       lambda p: p["cases"][1].update(parallel=2, at_most=1), lambda p: p["cases"].extend(
+                           {"id": f"more-{n}", "path": f"/search?n={n}", "expect_status": [200], "scan": True} for n in range(dast.SCAN_CASES))):
+            wrong = json.loads(json.dumps(plan))
+            change(wrong)
+            with self.assertRaises(ValueError):
+                dast.validate_plan(wrong, True)
+        with self.assertRaises(ValueError):  # never against a deployed environment
+            dast.validate_plan({**plan, "target": REMOTE}, True, remote=REMOTE)
+        with self.assertRaises(ValueError):  # and never without the say-so that data may be changed
+            dast.run(plan, Path("/nonexistent"), "/nonexistent", writes=False, active=True)
+        # The scan context holds the marked request and shuts out every other URL, the sign-in included.
+        made = dast.zap_plan(Path("traffic.har"), Path("out"), plan["target"], [plan["target"] + "/search?q=apple"])
+        context, job = made["env"]["contexts"][1], next(job for job in made["jobs"] if job["type"] == "activeScan")
+        self.assertTrue(re.fullmatch(context["includePaths"][0], plan["target"] + "/search?q=%3Cb%3E"))
+        self.assertTrue(re.fullmatch(context["excludePaths"][0], plan["target"] + "/login?q=me"))
+        self.assertFalse(re.fullmatch(context["excludePaths"][0], plan["target"] + "/search?q=%3Cb%3E"))
+        self.assertEqual([rule["id"] for rule in job["policyDefinition"]["rules"]], sorted(dast.ACTIVE_RULES))
+        self.assertEqual((job["policyDefinition"]["defaultThreshold"], job["parameters"]["maxScanDurationInMins"], job["parameters"]["context"]), ("off", dast.SCAN_MINUTES, "scan"))
+        self.assertEqual([job["type"] for job in dast.zap_plan(Path("traffic.har"), Path("out"), plan["target"])["jobs"]],
+                         ["passiveScan-config", "import", "passiveScan-wait", "report"])
+        # An attack changes the query: the alert finds its case by method and path, and names the parameter but not the value sent.
+        raw = {"site": [{"alerts": [{"pluginid": "40012", "alertRef": "40012", "riskcode": "3", "confidence": "2", "count": "1", "instances": [
+            {"uri": plan["target"] + "/search?q=%3Cscript%3E", "method": "GET", "param": "q", "attack": "<script>synthetic</script>"}]}]}]}
+        finding = dast.project_alerts(raw, plan)[0]
+        self.assertEqual((finding["observed_cases"], finding["unmapped_instances"], finding["active"], finding["params"]), (["search"], 0, "reflected XSS", ["q"]))
+        self.assertNotIn("synthetic", json.dumps(finding))
+
+    @unittest.skipUnless(os.environ.get("AGENT_TOOLS_DAST_ZAP_ARCHIVE") and os.environ.get("AGENT_TOOLS_DAST_JAVA"), "Explicit pinned ZAP archive and Java fixture required")
+    def test_real_zap_attacks_the_marked_case_and_no_other(self):
+        server, target = self.server(Reflecting)
+        archive, java = Path(os.environ["AGENT_TOOLS_DAST_ZAP_ARCHIVE"]), os.environ["AGENT_TOOLS_DAST_JAVA"]
+        with patch.object(dast, "INTERVAL", 0):
+            directory, report = dast.run(self.scan_plan(target), archive, java, writes=True, active=True)
+        self.addCleanup(lambda: shutil.rmtree(directory))
+        self.assertEqual((report["zap"]["status"], report["zap"]["mode"], report["zap"]["scanned_cases"]), ("complete", "recorded-traffic-passive-and-active", ["search"]), directory)
+        found = [finding for finding in report["findings"] if finding["rule"] == 40012]
+        self.assertEqual([(finding["observed_cases"], finding["params"], finding["severity"]) for finding in found], [(["search"], ["q"], "high")], report)
+        self.assertEqual((server.paths.count("/login"), server.paths.count("/quiet")), (1, 1))  # sent once each by the plan, never by the scan
+        attacks = [cookie for path, cookie in zip(server.paths, server.heads) if path == "/search"]
+        self.assertGreater(len(attacks), 20)
+        self.assertEqual(set(attacks), {"sid=synthetic-session"})  # the scan asks as the identity the case had
+        self.assertTrue(any("reset the instance" in gap for gap in report["coverage_gaps"]))
+        self.assertNotIn("alert(", (directory / "report.json").read_text())
+        # Without --active the mark changes nothing but a line that says so.
+        with patch.object(dast, "INTERVAL", 0):
+            plain, quiet = dast.run(self.scan_plan(target), archive, java, writes=True)
+        self.addCleanup(lambda: shutil.rmtree(plain))
+        self.assertEqual(quiet["zap"]["mode"], "recorded-traffic-passive")
+        self.assertTrue(any("not given --active" in gap for gap in quiet["coverage_gaps"]), quiet["coverage_gaps"])
 
 
 if __name__ == "__main__":

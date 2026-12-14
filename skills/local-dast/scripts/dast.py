@@ -28,11 +28,21 @@ import zipfile
 VERSION = "2.17.0"
 ARCHIVE_SHA256 = "94c8f767b1c2e94f0db66b3ae56514d5e3f5a728ee1b6c798e0c8fe2d61fbff0"
 ADDONS = {"automation", "callhome", "commonlib", "network", "pscan", "pscanrules", "exim", "reports"}
+# The active scan (--active) needs the release rules and what they declare as dependencies. No out-of-band service is configured, so nothing calls out.
+ACTIVE_ADDONS = {"ascanrules", "oast", "database"}
+# The rules the active scan runs: the ones that put a value into a parameter and judge the answer. Left out on purpose: rules whose
+# payload names a host on the internet (remote file inclusion, the out-of-band checks), file and directory guessing, and resource attacks.
+ACTIVE_RULES = {6: "path traversal", 20019: "external redirect", 40003: "CRLF injection", 40009: "server-side include", 40012: "reflected XSS",
+                40014: "stored XSS", 40016: "stored XSS (prime)", 40017: "stored XSS (spider)", 40018: "SQL injection", 40019: "SQL injection (MySQL, timing)",
+                40022: "SQL injection (PostgreSQL, timing)", 40024: "SQL injection (SQLite, timing)", 90017: "XSLT injection", 90019: "code injection",
+                90020: "command injection", 90021: "XPath injection", 90023: "XML external entity", 90035: "template injection",
+                90036: "template injection (blind)", 90037: "command injection (timing)"}
+SCAN_CASES, SCAN_MINUTES = 10, 5  # cases one plan may mark for the active scan, and how long the scan of all of them may take
 MAX_CASES, MAX_BODY, MAX_SENT = 50, 1024 * 1024, 64 * 1024
 LOCAL_CASES = 100  # a disposable instance on loopback takes twice the requests, and twice the time, of a deployed one
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 OPTIONAL = {"headers", "headers_env", "expect_json", "requires", "after", "method", "json", "json_env", "form", "form_env", "multipart", "session", "expect_text", "forbid_text",
-            "expect_headers", "forbid_headers", "session_token", "same_as", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most", "about"}
+            "expect_headers", "forbid_headers", "session_token", "same_as", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most", "about", "scan"}
 # What a refusal looks like when a case does not say: the statuses a replay under another identity (denied_to) must get.
 DENIED = [401, 403, 404]
 MAX_TIMEOUT, MAX_PARALLEL = 30, 10
@@ -370,6 +380,7 @@ def validate_plan(plan, writes=False, remote=None, policy=None, absent=None):
 
 
 def check_plan(plan, writes, remote, policy, absent, seen):
+    # The plan arrives here from expanded(): its own `headers` are already written into the cases, and each `denied_to` is a case.
     if not isinstance(plan, dict) or not {"target", "cases"} <= set(plan) <= {"target", "cases", "witnesses"}:
         raise ValueError("Plan requires target and cases, and takes witnesses and headers (a nonempty object of header names)")
     if remote is not None:
@@ -390,6 +401,16 @@ def check_plan(plan, writes, remote, policy, absent, seen):
             or not 1024 <= urlsplit(place).port <= 65535 or place == plan["target"] for name, place in witnesses.items()):
         raise ValueError("witnesses maps 1 to 4 names to http://127.0.0.1:PORT origins other than the target, on a loopback run")
     cases = plan["cases"]
+    # scan marks a request for ZAP's active scan (--active): its parameters are sent again many times with attack values.
+    begun, marked = set(), 0
+    for case in cases if isinstance(cases, list) else []:
+        if isinstance(case, dict) and "scan" in case:
+            marked += 1
+            if (case["scan"] is not True or remote is not None or marked > SCAN_CASES or {"witness", "parallel", "session_token"} & case.keys()
+                    or isinstance(case.get("session"), str) and case["session"] not in begun):
+                raise ValueError("scan is true, on at most 10 cases of a loopback plan, and never on a sign-in, a witness case or a parallel case")
+        if isinstance(case, dict) and isinstance(case.get("session"), str):
+            begun.add(case["session"])
     limit = MAX_CASES if remote is not None else LOCAL_CASES
     if not isinstance(cases, list) or not cases or sum(case.get("parallel", 1) if isinstance(case, dict) and type(case.get("parallel", 1)) is int else 1 for case in cases) > limit:
         raise ValueError(f"Plan must contain 1 to {limit} requests")
@@ -771,8 +792,8 @@ def verify_archive(path):
         raise ValueError("ZAP archive does not match the bundled SHA-256 pin")
 
 
-def extract_zap(archive, destination):
-    """Use only the pinned distribution and required passive-analysis add-ons."""
+def extract_zap(archive, destination, wanted=ADDONS):
+    """Use only the pinned distribution and the add-ons the analysis needs."""
     verify_archive(archive)
     inventory = []
     with zipfile.ZipFile(archive) as bundle:
@@ -781,22 +802,32 @@ def extract_zap(archive, destination):
             if path.is_absolute() or ".." in path.parts or "\\" in item.filename or stat.S_ISLNK(item.external_attr >> 16):
                 raise ValueError("Unsafe archive member")
             if item.filename.endswith(".zap"):
-                if path.name.split("-")[0] not in ADDONS:
+                if path.name.split("-")[0] not in wanted:
                     continue
                 inventory.append(path.name)
             bundle.extract(item, destination)
-    if {name.split("-")[0] for name in inventory} != ADDONS:
+    if {name.split("-")[0] for name in inventory} != wanted:
         raise ValueError("Pinned distribution is missing a required add-on")
     return destination / f"ZAP_{VERSION}", sorted(inventory)
 
 
-def zap_plan(har, output, target):
-    return {"env": {"contexts": [{"name": "local", "urls": [target], "includePaths": [re.escape(target) + r"/.*"]}],
+def zap_plan(har, output, target, scan=()):
+    """The automation plan: read the recorded traffic, and with `scan` (URLs as they were sent) attack those requests and no others."""
+    places = [re.escape(url.split("?")[0]) + r"(\?.*)?" for url in scan]
+    # The scan context shuts out every URL that is not one of the marked ones, so the sign-in and the unmarked cases are never attacked.
+    attack = [{"name": "scan", "urls": [target], "includePaths": places, "excludePaths": ["(?!(?:" + "|".join(places) + ")$).*"]}] if scan else []
+    return {"env": {"contexts": [{"name": "local", "urls": [target], "includePaths": [re.escape(target) + r"/.*"]}, *attack],
                     "parameters": {"failOnError": True, "failOnWarning": True, "progressToStdout": False}},
             "jobs": [
                 {"type": "passiveScan-config", "parameters": {"scanOnlyInScope": False}},
                 {"type": "import", "parameters": {"type": "har", "fileName": str(har)}},
                 {"type": "passiveScan-wait", "parameters": {"maxDuration": 1}},
+                *([{"type": "activeScan",
+                    "parameters": {"context": "scan", "maxRuleDurationInMins": 1, "maxScanDurationInMins": SCAN_MINUTES, "threadPerHost": 2, "addQueryParam": False,
+                                   "handleAntiCSRFTokens": False, "injectPluginIdInHeader": False, "scanHeadersAllRequests": False},
+                    "policyDefinition": {"defaultStrength": "medium", "defaultThreshold": "off",
+                                         "rules": [{"id": rule, "threshold": "medium", "strength": "medium"} for rule in sorted(ACTIVE_RULES)]}},
+                   {"type": "passiveScan-wait", "parameters": {"maxDuration": 1}}] if scan else []),
                 {"type": "report", "parameters": {"template": "traditional-json", "reportDir": str(output),
                                                   "reportFile": "zap-raw.json", "displayReport": False}},
             ]}
@@ -814,9 +845,11 @@ def project_alerts(raw, plan):
     if not isinstance(raw, dict) or "site" not in raw or not isinstance(raw["site"], list):
         raise ValueError("Invalid ZAP report")
     findings = []
-    case_ids = {}
+    case_ids, scanned = {}, {}
     for case in plan["cases"]:
         case_ids.setdefault((case.get("method", "GET"), plan["target"] + case["path"]), []).append(case["id"])
+        if case.get("scan"):  # an attack changes the query, so an active alert finds its case by method and path
+            scanned.setdefault((case.get("method", "GET"), (plan["target"] + case["path"]).split("?")[0]), []).append(case["id"])
     for site in raw["site"]:
         if not isinstance(site, dict) or not isinstance(site.get("alerts"), list):
             raise ValueError("Invalid ZAP site report")
@@ -830,9 +863,12 @@ def project_alerts(raw, plan):
             instances = alert.get("instances")
             if not isinstance(instances, list):
                 raise ValueError("Missing ZAP instance evidence")
-            matching, unmapped, ambiguous = set(), 0, 0
+            matching, unmapped, ambiguous, active, params = set(), 0, 0, rule in ACTIVE_RULES, set()
             for instance in instances:
-                matches = case_ids.get((instance.get("method") or "GET", instance.get("uri")), []) if isinstance(instance, dict) else []
+                place = (instance.get("method") or "GET", instance.get("uri")) if isinstance(instance, dict) and isinstance(instance.get("uri"), str) else None
+                matches = (case_ids.get(place) or (scanned.get((place[0], place[1].split("?")[0]), []) if active else [])) if place else []
+                if active and place and isinstance(instance.get("param"), str) and re.fullmatch(r"[A-Za-z0-9_.\-\[\]]{1,64}", instance["param"]):
+                    params.add(instance["param"])  # the name of the parameter that took the attack, never its value
                 matching.update(matches)
                 unmapped += not matches
                 ambiguous += len(matches) > 1
@@ -841,19 +877,22 @@ def project_alerts(raw, plan):
                              "severity": ["info", "low", "medium", "high"][risk],
                              "scanner_confidence": confidence, "instances": numeric(alert["count"]),
                              "observed_cases": sorted(matching), "unmapped_instances": unmapped,
-                             "ambiguous_instances": ambiguous,
+                             "ambiguous_instances": ambiguous, **({"active": ACTIVE_RULES[rule], "params": sorted(params)} if active else {}),
                              "reference": f"https://www.zaproxy.org/docs/alerts/{alert_ref}/", "disposition": "unreviewed"})
     return findings
 
 
-def analyze(archive, java, private, case_plan):
+def analyze(archive, java, private, case_plan, scan=()):
+    """ZAP over the recorded traffic. `scan` holds the ids of the cases to attack as well (loopback, --active)."""
     with tempfile.TemporaryDirectory(prefix="rasmus-dast-zap-") as name:
         runtime = Path(name)
-        home, addons = extract_zap(archive, runtime)
+        home, addons = extract_zap(archive, runtime, ADDONS | ACTIVE_ADDONS if scan else ADDONS)
         work = private / "zap-home"
         work.mkdir(mode=0o700)
         plan = private / "zap-plan.json"
-        write_json(plan, zap_plan(private / "traffic.har", private, case_plan["target"]))
+        write_json(plan, zap_plan(private / "traffic.har", private, case_plan["target"],
+                                  [case_plan["target"] + case["path"] for case in case_plan["cases"] if case["id"] in scan]))
+        began = time.monotonic()
         # ZAP opens its proxy port even when it only reads a file; a port of its own lets two runs on one machine both finish.
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -867,7 +906,7 @@ def analyze(archive, java, private, case_plan):
         with (private / "zap.log").open("xb") as log:
             process = subprocess.Popen(args, cwd=home, env=env, stdout=log, stderr=log, start_new_session=True)
             try:
-                code = process.wait(timeout=120)
+                code = process.wait(timeout=120 + (SCAN_MINUTES * 60 + 60 if scan else 0))
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
@@ -878,8 +917,10 @@ def analyze(archive, java, private, case_plan):
         if not raw_path.is_file() or raw_path.stat().st_size > 20 * MAX_BODY:
             raise ValueError("ZAP report is missing or exceeds limit")
         findings = project_alerts(json.loads(raw_path.read_text()), case_plan)
+        # ponytail: ZAP does not say that it stopped at its time limit; the clock does. Read its own log if the two disagree.
+        attacked = {"scanned_cases": sorted(scan), "scan_cut_short": time.monotonic() - began >= SCAN_MINUTES * 60} if scan else {}
         return findings, {"version": VERSION, "archive_sha256": ARCHIVE_SHA256, "addons": addons,
-                          "mode": "recorded-traffic-passive", "status": "complete"}
+                          "mode": "recorded-traffic-passive-and-active" if scan else "recorded-traffic-passive", **attacked, "status": "complete"}
 
 
 def policy_pairs(plan, policy, observations):
@@ -926,9 +967,11 @@ def render(report, directory):
     os.chmod(directory / "review.md", 0o600)
 
 
-def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, out=None):
+def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, out=None, active=False):
     plan = expanded(plan)
     validate_plan(plan, writes, remote, policy)
+    if active and (remote is not None or not writes or not archive):
+        raise ValueError("--active attacks the marked cases: only on a loopback target, with --allow-writes and a ZAP archive")
     if archive:
         verify_archive(archive)
         if not java or not Path(java).is_absolute() or not Path(java).is_file() or not os.access(java, os.X_OK):
@@ -949,7 +992,10 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
         try:
             # ZAP names an alert's URL as it was sent; map it to a case through the paths the capture filled in.
             sent = {entry["comment"]: entry["request"]["url"][len(plan["target"]):] for entry in har["log"]["entries"]}
-            findings, zap = analyze(archive, java, private, {**plan, "cases": [{**case, "path": sent.get(case["id"], case["path"])} for case in plan["cases"]]})
+            # Only a request the app answered with success is worth attacking: a refused one answers every attack the same way.
+            worked = {row["id"] for row in observations if row["state"] == "pass" and 200 <= row.get("status", 0) < 400}
+            scan = {case["id"] for case in plan["cases"] if case.get("scan") and case["id"] in worked} if active else set()
+            findings, zap = analyze(archive, java, private, {**plan, "cases": [{**case, "path": sent.get(case["id"], case["path"])} for case in plan["cases"]]}, scan)
         except (OSError, ValueError, KeyError, TypeError, RecursionError, zipfile.BadZipFile):
             zap = {"status": "incomplete", "reason": "analysis-failed-see-private-log"}
     pairs = policy_pairs(plan, policy, observations) if policy else []
@@ -962,7 +1008,8 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
     scope = (["No crawler, browser execution or active vulnerability scan. The TLS certificate was verified; the TLS configuration was not assessed.",
               "The target is a deployed environment: every request had its real effect there, and nothing was isolated or reset."]
              if remote else
-             ["No crawler, browser execution, active vulnerability scan or TLS.",
+             ["No crawler, browser execution, active vulnerability scan or TLS." if not zap.get("scanned_cases") else
+              f"No crawler, browser execution or TLS. The active scan attacked only the cases marked scan, with ZAP's injection rules, for at most {SCAN_MINUTES} minutes.",
               "Loopback scoping does not sandbox the application or prevent its outbound connections."])
     report = {"schema_version": 1, "status": "incomplete" if incomplete else "candidates" if failed else "no-candidates",
               "target": "remote" if remote else "loopback", "run_tag": tag,
@@ -972,6 +1019,15 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
               "evidence": {"har_sha256": digest(private / "traffic.har"), "plan_sha256": digest(private / "plan.json")}}
     if zap["status"] != "complete":
         report["coverage_gaps"].append("ZAP passive analysis did not complete.")
+    marked = [case["id"] for case in plan["cases"] if case.get("scan")]
+    if marked and zap["status"] == "complete":
+        left = sorted(set(marked) - set(zap.get("scanned_cases", [])))
+        if left:
+            report["coverage_gaps"].append("Marked scan and not attacked (" + ("the case did not pass with success" if active else "the run was not given --active") + "): " + ", ".join(left) + ".")
+        if zap.get("scan_cut_short"):
+            report["coverage_gaps"].append("The active scan reached its time limit; some parameters or rules were not tried. Mark fewer cases in one plan.")
+        if zap.get("scanned_cases"):
+            report["coverage_gaps"].append("The active scan sent each marked request many times with attack values; reset the instance's data before another run.")
     if any(changes_state(case) for case in plan["cases"]):
         report["coverage_gaps"].append("State-changing requests were sent; reset the instance's data before another run.")
     if policy:
@@ -996,6 +1052,8 @@ def main():
     parser.add_argument("--java", help="Absolute path to a Java 17+ executable")
     parser.add_argument("--allow-writes", action="store_true",
                         help="Send the plan's state-changing cases (POST, PUT, PATCH, DELETE; a JSON-RPC read needs no flag); only where data may be changed")
+    parser.add_argument("--active", action="store_true",
+                        help="Also attack the cases marked scan with ZAP's injection rules; loopback only, with --allow-writes, on a disposable instance")
     parser.add_argument("--policy", type=Path, metavar="PROFILE",
                         help="security/profile.md of the source repository; its Access policy table judges the cases tagged with policy")
     parser.add_argument("--out", type=Path, metavar="FOLDER", help="An existing private folder to make the run directory in, instead of the system's temporary folder")
@@ -1030,7 +1088,9 @@ def main():
     cases = plan.get("cases") if isinstance(plan, dict) else None
     if not args.allow_writes and isinstance(cases, list) and any(isinstance(c, dict) and changes_state(c) for c in cases):
         parser.error("The plan holds state-changing cases; they run only with --allow-writes")
-    directory, report = run(plan, args.zap_archive, args.java, args.allow_writes, args.remote, policy, args.out)
+    if args.active and (args.remote or not args.allow_writes or not args.zap_archive):
+        parser.error("--active needs a loopback target, --allow-writes and --zap-archive")
+    directory, report = run(plan, args.zap_archive, args.java, args.allow_writes, args.remote, policy, args.out, args.active)
     print(json.dumps({"status": report["status"], "report": str(directory / "report.json"), "review": str(directory / "review.md")}))
     return {"no-candidates": 0, "candidates": 1, "incomplete": 2}[report["status"]]
 
