@@ -32,7 +32,7 @@ MAX_CASES, MAX_BODY, MAX_SENT = 50, 1024 * 1024, 64 * 1024
 LOCAL_CASES = 100  # a disposable instance on loopback takes twice the requests, and twice the time, of a deployed one
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 OPTIONAL = {"headers", "headers_env", "expect_json", "requires", "after", "method", "json", "json_env", "form", "form_env", "multipart", "session", "expect_text", "forbid_text",
-            "expect_headers", "forbid_headers", "session_token", "same_as", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most"}
+            "expect_headers", "forbid_headers", "session_token", "same_as", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most", "about"}
 # What a refusal looks like when a case does not say: the statuses a replay under another identity (denied_to) must get.
 DENIED = [401, 403, 404]
 MAX_TIMEOUT, MAX_PARALLEL = 30, 10
@@ -50,7 +50,7 @@ TAKEN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~@-]{0,4095}\Z")  # @ for an addre
 REFERENCE = re.compile(r"\{([^{}]*)\}")
 WHOLE = re.compile(r"\{([a-z][a-z0-9_]{0,31})\}\Z")  # a value that is one {name} and nothing else
 # Where a whole value may be a {name}. In the first two the taken value keeps its type; in the rest it is sent or compared as text.
-TYPED, TEXTUAL = ("json", "expect_json"), ("form", "multipart", "expect_text", "forbid_text", "expect_headers", "forbid_headers")
+TYPED, TEXTUAL = ("json", "expect_json"), ("form", "multipart", "expect_text", "forbid_text", "expect_headers", "forbid_headers", "about")
 REFUSED = {"host", "connection", "content-length", "transfer-encoding", "accept-encoding", "proxy-authorization", "upgrade"}
 # A canary is a run of these in an answer, 8 characters or more; the plan holds only its SHA-256.
 CANARY = re.compile(r"[A-Za-z0-9_-]{8,}")
@@ -324,7 +324,16 @@ def expected(policy, case):
 def expanded(plan):
     """The plan with every `denied_to` written out: after a read that passed, the same read as each other identity, which must be
     refused and must not show what the first answer was required to show. A plan without `denied_to` comes back as it is."""
-    if not isinstance(plan, dict) or not isinstance(plan.get("cases"), list) or not any(isinstance(c, dict) and {"denied_to", "denied_status"} & c.keys() for c in plan["cases"]):
+    if not isinstance(plan, dict) or not isinstance(plan.get("cases"), list):
+        return plan
+    if isinstance(plan.get("headers"), dict) and plan["headers"] and all(isinstance(key, str) for key in plan["headers"]):
+        # The plan's own headers go under every case's (a User-Agent the app insists on, an Accept); a case's own header of the same name wins.
+        def under(case):
+            own = {key.lower() for field in ("headers", "headers_env") if isinstance(case.get(field), dict) for key in case[field] if isinstance(key, str)}
+            return {**case, "headers": {**{key: value for key, value in plan["headers"].items() if key.lower() not in own}, **(case.get("headers") or {})}}
+        plan = {**{key: value for key, value in plan.items() if key != "headers"},
+                "cases": [under(case) if isinstance(case, dict) and "witness" not in case and isinstance(case.get("headers", {}), dict) else case for case in plan["cases"]]}
+    if not any(isinstance(c, dict) and {"denied_to", "denied_status"} & c.keys() for c in plan["cases"]):
         return plan
     cases, sessions = [], set()
     for case in plan["cases"]:
@@ -362,7 +371,7 @@ def validate_plan(plan, writes=False, remote=None, policy=None, absent=None):
 
 def check_plan(plan, writes, remote, policy, absent, seen):
     if not isinstance(plan, dict) or not {"target", "cases"} <= set(plan) <= {"target", "cases", "witnesses"}:
-        raise ValueError("Plan requires target and cases, and takes witnesses")
+        raise ValueError("Plan requires target and cases, and takes witnesses and headers (a nonempty object of header names)")
     if remote is not None:
         # A deployed target is the one host named on the command line; a plan alone can never choose it.
         if not isinstance(remote, str) or not REMOTE.fullmatch(remote) or plan["target"] != remote:
@@ -438,6 +447,8 @@ def check_plan(plan, writes, remote, policy, absent, seen):
             raise ValueError("method must be GET, POST, PUT, PATCH or DELETE")
         if "witness" in case and (case["witness"] not in plan.get("witnesses", {}) or method != "GET" or {"session", "headers_env", "policy", "parallel"} & case.keys()):
             raise ValueError("A witness case is a GET to a named witness, with no session, credentials or policy")
+        if not isinstance(case.get("about", "x"), str) or not 1 <= len(case.get("about", "x")) <= 256:
+            raise ValueError("about is a short text: the marker of the items or lines the body checks look at")
         if type(case.get("timeout", 1)) is not int or not 1 <= case.get("timeout", 1) <= MAX_TIMEOUT:
             raise ValueError("timeout is a whole number of seconds, 1 to 30")
         if "parallel" in case or "at_most" in case:
@@ -658,6 +669,8 @@ def capture(plan, writes=False, remote=None, policy=None, tag=None):
                 # Equal status and equal body. A case that got no answer is not "the same" as anything.
                 checks["same"] = answers.get(case["same_as"]) == answers[case["id"]]
             text = body.decode("utf-8", "replace")
+            if "about" in case:
+                text = "\n".join(about(text, case["about"]))
             for field, check, wanted in (("expect_text", "text", True), ("forbid_text", "absent", False)):
                 if field in case:
                     # Which texts failed, by their place in the plan's list: a text may hold a taken value, a number never does.
@@ -721,6 +734,18 @@ def capture(plan, writes=False, remote=None, policy=None, tag=None):
             time.sleep(min(INTERVAL, max(0, deadline - time.monotonic())))
     return observations, {"log": {"version": "1.2", "creator": {"name": "local-dast", "version": "0.1"}, "entries": entries,
                                   **({"_witnessed": seen_by_witness} if seen_by_witness else {})}}
+
+
+def about(text, marker):
+    """The parts of an answer that hold the marker: the items of its JSON list (or of the lists directly under its object), else its lines.
+    A log or a mailbox keeps what earlier runs left; a check that looks only at the items with this run's marker judges this run."""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        parsed = None
+    items = parsed if isinstance(parsed, list) else [item for value in parsed.values() if isinstance(value, list) for item in value] if isinstance(parsed, dict) else None
+    parts = [json.dumps(item, ensure_ascii=False) for item in items] if items is not None else text.splitlines()
+    return [part for part in parts if marker in part]
 
 
 def race(origin, case, timeout, cookies, bearer, mcp_session):

@@ -1016,6 +1016,21 @@ class DastTests(unittest.TestCase):
         # What the app would do when a stored URL is fetched: call the outside host, here with a stored credential.
         urlopen(Request(outside + "/hook/dast-ssrf-marker", data=b"{}", headers={"X-Api-Key": "synthetic-stored-key-canary"}))
         key = hashlib.sha256(b"synthetic-stored-key-canary").hexdigest()
+        # A log keeps what earlier runs left; `about` looks only at the items that hold this run's marker.
+        scoped = {"target": target, "witnesses": {"outside": outside}, "headers": {"User-Agent": "Mozilla/5.0 synthetic", "Accept": "text/html"}, "cases": [
+            {"id": "page", "path": "/ua", "headers": {"accept": "application/json"}, "expect_status": [200]},
+            {"id": "this-run-sent-no-key", "path": "/_seen", "witness": "outside", "about": "hook/other-run-{run}", "expect_status": [200], "forbid_canary": [key]},
+            {"id": "that-run-did", "path": "/_seen", "witness": "outside", "about": "dast-ssrf-marker", "expect_status": [200], "forbid_canary": [key], "expect_text": ["/hook/"]}]}
+        with patch.object(dast, "INTERVAL", 0), patch.object(dast, "request", wraps=dast.request) as sent:
+            rows, _ = dast.capture(scoped)
+        self.assertEqual([row["state"] for row in rows], ["pass", "pass", "assertion-failed"])
+        self.assertEqual(rows[2]["checks"], {"status": True, "text": True, "canary_absent": False})
+        self.assertEqual([call.args[1].get("headers") for call in sent.call_args_list], [{"User-Agent": "Mozilla/5.0 synthetic", "accept": "application/json"}, None, None])
+        self.assertEqual(dast.about("first line\nsecond dast line", "dast"), ["second dast line"])
+        self.assertEqual(dast.about('{"seen": [{"path": "/a"}, {"path": "/b/dast"}], "n": 2}', "dast"), ['{"path": "/b/dast"}'])
+        with self.assertRaises(ValueError):
+            dast.validate_plan({**scoped, "headers": {"Host": "x\ny"}})
+        server.paths.clear()
         plan = {"target": target, "witnesses": {"outside": outside}, "cases": [
             {"id": "health", "path": "/", "expect_status": [200]},
             {"id": "nothing-was-fetched", "path": "/_seen", "witness": "outside", "after": ["health"], "expect_status": [200], "forbid_text": ["dast-ssrf-marker"]},
@@ -1147,7 +1162,10 @@ class DastTests(unittest.TestCase):
                   {"method": "POST", "path": "/api/import", "why_not": "needs a service the copy does not run"}]
         result = coverage.coverage(routes, list(coverage.ran_cases(where)))
         self.assertEqual(result, {"routes": 6, "covered": 3, "excused": 1, "missing": ["DELETE /api/docs/{id}", "GET /api/admin"],
-                                  "one_identity": ["GET /api/users/:user/notes"], "not_a_route": ["stray"]})
+                                  "one_identity": ["GET /api/users/:user/notes"], "not_a_route": ["stray"], "never_worked": []})
+        # A case with a made-up id that is refused shows nothing: the route has to work once, for an object that exists.
+        refused = [(method, path, who, label, False) for method, path, who, label, _ in coverage.ran_cases(where)]
+        self.assertEqual(coverage.coverage(routes, refused)["never_worked"], ["GET /api/docs/{id}", "GET /api/users/:user/notes"])
         routes[2]["one_identity"] = "the caller's own notes whatever the segment says"
         self.assertEqual(coverage.coverage(routes, list(coverage.ran_cases(where)))["one_identity"], [])
         (where / "routes.json").write_text(json.dumps(routes))

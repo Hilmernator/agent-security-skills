@@ -15,6 +15,9 @@ ran (it got an answer) and its method and path fit the route. Prints one JSON ob
   missing         routes with no case that ran and no `why_not`
   one_identity    routes that name an object ({...}, :name or <name> in the path) and were sent by one identity only, with
                   no `one_identity` saying why that is enough: nobody asked whether a second user gets the same object
+  never_worked    routes that name an object where no case passed with a success status (2xx or 3xx): nobody showed
+                  that the route works for an object that exists, so a refusal there proves nothing. A case sent with a
+                  made-up id gets a 404 from every route and asks none of them anything
   not_a_route     cases that ran against a path no route fits: the list is short of a route
   covered, excused, routes: counts
 
@@ -27,7 +30,7 @@ the reason the app gives it nothing to ask:
   unanswered      questions with no entry, or an entry with neither cases nor `why_not`
   unasked         questions whose cases did not run in any run under the out folder
 
-Exit 0 when all five lists are empty, 1 otherwise, 2 when the input cannot be read.
+Exit 0 when all six lists are empty, 1 otherwise, 2 when the input cannot be read.
 It reads the private plans for methods, paths and identity labels only, and prints none of their values.
 """
 import json
@@ -80,7 +83,8 @@ def identity(case):
 
 
 def ran_cases(out):
-    """(method, path with every {name} as one segment, identity, case id) for each case that got an answer in any run under out."""
+    """(method, path with every {name} as one segment, identity, case id, worked) for each case that got an answer in any run under out.
+    `worked` says the case passed with a success status: the route did its work for that caller."""
     for report in sorted(Path(out).glob("*/report.json")):
         plan = report.parent / "private" / "plan.json"
         if not plan.is_file():
@@ -89,16 +93,19 @@ def ran_cases(out):
         for row in json.loads(report.read_text())["cases"]:
             case = cases.get(row["id"])
             if case and "status" in row | ({"status": 0} if "answers" in row else {}) and "witness" not in case:
-                yield case.get("method", "GET"), re.sub(r"\{[a-z][a-z0-9_]*\}", "x", case["path"].split("?")[0]), identity(case), case["id"]
+                worked = row.get("state") == "pass" and 200 <= row.get("status", 0) < 400
+                yield case.get("method", "GET"), re.sub(r"\{[a-z][a-z0-9_]*\}", "x", case["path"].split("?")[0]), identity(case), case["id"], worked
 
 
 def coverage(routes, cases):
     shaped = [(route, *pattern(route["path"])) for route in routes]
-    seen, stray = {index: set() for index in range(len(routes))}, set()
-    for method, path, who, label in cases:
+    seen, stray, works = {index: set() for index in range(len(routes))}, set(), set()
+    for method, path, who, label, worked in cases:
         fits = [(literal, index) for index, (route, regex, literal) in enumerate(shaped) if route["method"].upper() == method and regex.fullmatch(path)]
         if fits:
             seen[max(fits)[1]].add(who)
+            if worked:
+                works.add(max(fits)[1])
         else:
             stray.add(label)
     name = lambda route: f"{route['method'].upper()} {route['path']}"
@@ -107,7 +114,8 @@ def coverage(routes, cases):
              if len(seen[index]) == 1 and PARAMETER.search(route["path"]) and not route.get("one_identity")]
     return {"routes": len(routes), "covered": sum(bool(who) for who in seen.values()),
             "excused": sum(not seen[index] and bool(route.get("why_not")) for index, route in enumerate(routes)),
-            "missing": missing, "one_identity": alone, "not_a_route": sorted(stray)}
+            "missing": missing, "one_identity": alone, "not_a_route": sorted(stray),
+            "never_worked": [name(route) for index, route in enumerate(routes) if seen[index] and index not in works and PARAMETER.search(route["path"])]}
 
 
 def questions(answers, ran):
@@ -136,7 +144,7 @@ def main(argv):
         print(json.dumps({"status": "unreadable", "error": "routes.json is a nonempty list of {method, path} with optional who, why_not and one_identity; questions.json maps a question to {cases} or {why_not}; the folder holds dast.py runs"}))
         return 2
     print(json.dumps(result, indent=1))
-    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "unanswered", "unasked")) else 0
+    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "never_worked", "unanswered", "unasked")) else 0
 
 
 if __name__ == "__main__":
