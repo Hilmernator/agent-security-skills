@@ -21,7 +21,8 @@ def main():
     dialogs, outside, visited, seen = [], set(), [], set()
     with sync_playwright() as play:
         browser = play.chromium.launch()
-        context = browser.new_context(extra_http_headers=job["headers"], ignore_https_errors=False)
+        # The instance is this machine's own (probe.py allows nothing else); its development certificate is not a finding.
+        context = browser.new_context(extra_http_headers=job["headers"], ignore_https_errors=job["origin"].startswith("https://"))
 
         def guard(route):
             url = route.request.url

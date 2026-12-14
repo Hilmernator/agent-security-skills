@@ -70,7 +70,7 @@ Measured on 2026-12-14 on macOS with Homebrew's OpenJDK 21 against the collectio
 
 What each probe is held to, in the script and not by instruction:
 
-- Target: `http://127.0.0.1:PORT` (or `localhost`, `::1`) and nothing else; an API description by URL only from that origin.
+- Target: `http://127.0.0.1:PORT` or `https://127.0.0.1:PORT` (or `localhost`, `::1`) and nothing else; an API description by URL only from that origin. Over HTTPS the probes, like the runner, take the instance's certificate without checking it: the connection stays on this machine, and a development copy's certificate is self-signed or for another name. ffuf, nuclei, sqlmap, dalfox, Schemathesis and the browser were each run against a loopback HTTPS server with a self-signed certificate for another name on 2026-12-14 (the tests in `test/test_probe.py`); ZAP's active scan over HTTPS has not been tried yet.
 - Time: `--seconds`, 30 to 900, default 300 (nuclei 900: its full template set takes most of that on a real app), and the process is killed a minute after.
 - ffuf: the skill's own list `scripts/paths.txt`, 50 requests a second, 5 threads, calibrated against the app's answer to a made-up path so a catch-all page does not count, 404 filtered.
 - nuclei: http templates only, no out-of-band service (`-ni`), no update check, templates tagged `dos` left out, 100 requests a second, no request or response bodies in its output.

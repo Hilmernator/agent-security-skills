@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import sqlite3
+import ssl
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -269,6 +270,82 @@ class AttackProbeTest(unittest.TestCase):
         self.assertNotIn("signature-altered", accepted)
         self.assertNotIn("secret", json.dumps(summary).replace("secret\"", ""))
 
+
+
+class TlsProbeTest(unittest.TestCase):
+    """The same apps behind a self-signed certificate for another name, as a development copy serves HTTPS."""
+
+    @classmethod
+    def setUpClass(cls):
+        openssl = shutil.which("openssl")
+        if not openssl:
+            raise unittest.SkipTest("no openssl to make a throw-away certificate")
+        cls.folder = Path(tempfile.mkdtemp())
+        cert, key = cls.folder / "cert.pem", cls.folder / "key.pem"
+        subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", str(key), "-out", str(cert),
+                        "-subj", "/CN=other.test"], check=True, capture_output=True)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        cls.servers = []
+        for handler in (Exposed, Vulnerable):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            cls.servers.append(server)
+        cls.exposed, cls.vulnerable = (f"https://127.0.0.1:{server.server_port}" for server in cls.servers)
+
+    @classmethod
+    def tearDownClass(cls):
+        for server in cls.servers:
+            server.shutdown()
+        shutil.rmtree(cls.folder)
+
+    def setUp(self):
+        self.out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.out)
+
+    def test_only_loopback_may_be_reached_over_https(self):
+        code, said = probe("discover", "https://example.com:443", "--out", self.out)
+        self.assertEqual(code, 2)
+        self.assertIn("127.0.0.1:PORT", said)
+
+    @unittest.skipUnless(shutil.which("ffuf"), "ffuf not installed")
+    def test_discovery_reaches_an_https_instance(self):
+        code, summary = probe("discover", self.exposed, "--out", self.out, "--seconds", "30")
+        self.assertEqual(code, 0, summary)
+        self.assertIn("/.git/config", {row["path"] for row in summary["found"]})
+
+    @unittest.skipUnless(shutil.which("sqlmap"), "sqlmap not installed")
+    def test_sqlmap_signs_in_and_reaches_the_query_over_https(self):
+        code, summary = probe("sql", self.vulnerable, "--path", "/account-search?q=apple", "--sign-in", "bob", "/login", "DAST_BOB_FORM",
+                              "--csrf-field", "csrf_token", "--out", self.out, "--seconds", "300", env={"DAST_BOB_FORM": "user=bob&password=synthetic-pw"})
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["signed_in"][0]["set_by_sign_in"], ["sid"])
+        self.assertIn("Parameter: q (GET)", "".join(summary["found"]))
+
+    @unittest.skipUnless(shutil.which("dalfox"), "dalfox not installed")
+    def test_dalfox_reaches_an_https_instance(self):
+        code, summary = probe("xss", self.vulnerable, "--path", "/echo?q=a", "--out", self.out, "--seconds", "120")
+        self.assertEqual(code, 0, summary)
+        self.assertTrue(summary["found"], summary)
+
+    @unittest.skipUnless(shutil.which("schemathesis"), "schemathesis not installed")
+    def test_schemathesis_reaches_an_https_instance(self):
+        code, summary = probe("schema", self.exposed, self.exposed + "/openapi.json", "--out", self.out, "--seconds", "30")
+        self.assertEqual(code, 0, summary)
+        self.assertTrue(summary["tested"], summary)
+
+    @unittest.skipUnless(shutil.which("uv"), "uv not installed")
+    def test_the_browser_reaches_an_https_instance(self):
+        code, summary = probe("browser", self.vulnerable, "--path", "/page", "--out", self.out, "--seconds", "120")
+        self.assertEqual(code, 0, summary)
+        self.assertIn({"page": "/page", "kind": "alert", "marker": True}, summary["found"])
+
+    @unittest.skipUnless(shutil.which("nuclei") and Path.home().joinpath("nuclei-templates").is_dir(), "nuclei or its templates not installed")
+    def test_nuclei_reaches_an_https_instance(self):
+        code, summary = probe("nuclei", self.exposed, "--out", self.out, "--seconds", "60", "--tags", "git")
+        self.assertEqual(code, 0, summary)
+        self.assertIn("git-config", {row["template"] for row in summary["found"]})
 
 if __name__ == "__main__":
     unittest.main()

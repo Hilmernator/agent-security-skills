@@ -343,7 +343,7 @@ class DastTests(unittest.TestCase):
         self.assertIn(REMOTE + "/", (directory / "private/traffic.har").read_text())
 
     def test_scope_and_entire_plan_validate_before_network(self):
-        for target in ["http://localhost:8000", "http://127.0.0.2:8000", "https://127.0.0.1:8000", "http://127.0.0.1:8000/", "http://127.0.0.1:8000@evil.invalid", "http://127.0.0.1:22"]:
+        for target in ["http://localhost:8000", "http://127.0.0.2:8000", "https://127.0.0.2:8000", "https://127.0.0.1:22", "http://127.0.0.1:8000/", "http://127.0.0.1:8000@evil.invalid", "http://127.0.0.1:22"]:
             with self.subTest(target=target), self.assertRaises(ValueError):
                 dast.validate_plan(self.plan(target))
         for path in ["//evil.invalid/", "http://evil.invalid", "/\r\nHost: other", "/#secret", "/\\other"]:
@@ -630,6 +630,30 @@ class DastTests(unittest.TestCase):
             with self.subTest(change=number), self.assertRaises(ValueError):
                 dast.validate_plan(bad, writes=True)
         dast.validate_plan(self.taking_plan(target, ["data", 0, "id"]), writes=True)
+
+    def test_a_loopback_instance_that_serves_only_https_is_asked_over_https(self):
+        openssl = shutil.which("openssl")
+        if not openssl:
+            self.skipTest("No openssl binary to make a throw-away certificate")
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(folder))
+        subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", str(folder / "key.pem"),
+                        "-out", str(folder / "cert.pem"), "-subj", "/CN=other.test"], check=True, capture_output=True)
+        server, plain = self.server()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(folder / "cert.pem", folder / "key.pem")
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        target = plain.replace("http://", "https://")
+        with patch.object(dast, "INTERVAL", 0):
+            rows, har = dast.capture(self.plan(target))
+            self.assertEqual((rows[0]["state"], rows[0]["status"]), ("pass", 200))
+            self.assertTrue(har["log"]["entries"][0]["request"]["url"].startswith("https://127.0.0.1:"))
+            directory, report = dast.run(self.plan(target))
+        self.addCleanup(lambda: shutil.rmtree(directory))
+        self.assertIn("TLS to this machine's instance, its certificate not checked; the TLS setup was not assessed.", report["coverage_gaps"])
+        for wrong in ("https://localhost:8443", "https://127.0.0.1", "https://10.0.0.1:8443"):
+            with self.assertRaises(ValueError):
+                dast.validate_plan(self.plan(wrong))
 
     def test_a_stored_secret_in_any_answer_is_named_by_kind_and_field_and_never_shown(self):
         _, target = self.server(Leaky)

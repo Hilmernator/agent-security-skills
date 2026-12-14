@@ -420,9 +420,10 @@ def check_plan(plan, writes, remote, policy, absent, seen):
             raise ValueError("A remote target must be one https://hostname origin, the same in the plan and in --remote")
         origin = (remote.removeprefix("https://"), 443)
     else:
-        if not isinstance(plan["target"], str) or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", plan["target"]):
-            raise ValueError("Target must be an exact http://127.0.0.1:PORT origin")
-        origin = ("127.0.0.1", urlsplit(plan["target"]).port)
+        if not isinstance(plan["target"], str) or not re.fullmatch(r"https?://127\.0\.0\.1:[0-9]{1,5}", plan["target"]):
+            raise ValueError("Target must be an exact http://127.0.0.1:PORT or https://127.0.0.1:PORT origin")
+        # The third item says the instance speaks TLS: a copy that serves HTTPS only is asked over HTTPS, as a browser asks it.
+        origin = ("127.0.0.1", urlsplit(plan["target"]).port, plan["target"].startswith("https://"))
         if not 1024 <= origin[1] <= 65535:
             raise ValueError("Target port must be between 1024 and 65535")
     witnesses = plan.get("witnesses", {"x": "http://127.0.0.1:1024"})
@@ -580,8 +581,12 @@ def request(origin, case, timeout, cookies=None, bearer=None, mcp_session=None):
             raise ValueError("Request body exceeds 64 KiB")
         if "content-type" not in {key.lower() for key in headers}:  # a case's own Content-Type wins: a JSON body sent as text/plain is a case worth writing
             headers["Content-Type"] = kind
-    host, port = origin
-    if host == "127.0.0.1":
+    host, port, *tls = origin
+    if host == "127.0.0.1" and tls and tls[0]:
+        # This machine's own instance, with the certificate a development copy has (self-signed, for another name). The
+        # connection never leaves the machine, so there is no one in the middle to keep out; the TLS setup is not assessed.
+        connection = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl._create_unverified_context())
+    elif host == "127.0.0.1":
         connection = http.client.HTTPConnection(host, port, timeout=timeout)
     else:
         # The system trust store and the hostname check, as they are. A certificate that fails is a result to report.
@@ -1052,8 +1057,9 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
     scope = (["No crawler, browser execution or active vulnerability scan. The TLS certificate was verified; the TLS configuration was not assessed.",
               "The target is a deployed environment: every request had its real effect there, and nothing was isolated or reset."]
              if remote else
-             ["No crawler, browser execution, active vulnerability scan or TLS." if not zap.get("scanned_cases") else
-              f"No crawler, browser execution or TLS. The active scan attacked only the cases marked scan, with ZAP's injection rules, for at most {SCAN_MINUTES} minutes.",
+             ["No crawler, browser execution or active vulnerability scan." if not zap.get("scanned_cases") else
+              f"No crawler or browser execution. The active scan attacked only the cases marked scan, with ZAP's injection rules, for at most {SCAN_MINUTES} minutes.",
+              "TLS to this machine's instance, its certificate not checked; the TLS setup was not assessed." if plan["target"].startswith("https://") else "No TLS.",
               "Loopback scoping does not sandbox the application or prevent its outbound connections."])
     report = {"schema_version": 1, "status": "incomplete" if incomplete else "candidates" if failed else "no-candidates",
               "target": "remote" if remote else "loopback", "run_tag": tag,

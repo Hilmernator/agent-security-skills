@@ -34,7 +34,8 @@ from pathlib import Path  # noqa: E402
 from urllib.error import HTTPError, URLError  # noqa: E402
 from http.cookiejar import CookieJar  # noqa: E402
 from urllib.parse import urlencode, urlsplit  # noqa: E402
-from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener  # noqa: E402
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, HTTPSHandler, Request, build_opener  # noqa: E402
+import ssl  # noqa: E402
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 HEADER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
@@ -61,11 +62,17 @@ def origin_of(text):
     """The loopback origin a probe may send to, or ValueError."""
     # ponytail: loopback only; a deployed target needs remote mode's checks and a rate its provider allows.
     parts = urlsplit(text)
-    if parts.scheme != "http" or parts.hostname not in LOOPBACK or not parts.port or parts.username or parts.query or parts.fragment \
+    if parts.scheme not in ("http", "https") or parts.hostname not in LOOPBACK or not parts.port or parts.username or parts.query or parts.fragment \
             or parts.path not in ("", "/"):
-        raise ValueError("a probe sends only to http://127.0.0.1:PORT, the disposable instance")
+        raise ValueError("a probe sends only to http://127.0.0.1:PORT or https://127.0.0.1:PORT, the disposable instance")
     host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-    return f"http://{host}:{parts.port}"
+    return f"{parts.scheme}://{host}:{parts.port}"
+
+
+def loopback_tls():
+    """HTTPS to this machine's instance takes the certificate a development copy has (self-signed, for another name): the
+    connection never leaves the machine, and origin_of() lets nothing else through. The TLS setup is not assessed."""
+    return HTTPSHandler(context=ssl._create_unverified_context())
 
 
 def identities(given):
@@ -102,7 +109,7 @@ def sign_in(origin, name, path, variable, csrf_field=None):
         raise ValueError(f"{variable} is not set to the sign-in form, one line, name=value&name=value")
     request_path(path, form, "POST")
     jar = CookieJar()
-    opener = build_opener(HTTPCookieProcessor(jar), NoRedirect)
+    opener = build_opener(HTTPCookieProcessor(jar), NoRedirect, loopback_tls())
     try:
         with opener.open(Request(origin + path), timeout=10) as answer:
             page = answer.read(2_000_000).decode("utf-8", "replace")
@@ -261,7 +268,7 @@ class NoRedirect(HTTPRedirectHandler):
 def send(origin, path, method, header, value):
     request = Request(origin + path, method=method, headers={header: value} if value is not None else {})
     try:
-        with build_opener(NoRedirect).open(request, timeout=10) as answer:
+        with build_opener(NoRedirect, loopback_tls()).open(request, timeout=10) as answer:
             return answer.status
     except HTTPError as error:
         return error.code
@@ -354,6 +361,8 @@ def schema(origin, private, who, seconds, writes, location):
              "--report", "json", "--report-json-path", str(raw), "--report-dir", str(private), "--output-sanitize", "true"]
     if not writes:
         argv += ["--include-method", "GET"]
+    if origin.startswith("https://"):
+        argv += ["--tls-verify", "false"]  # this machine's instance and its development certificate; see loopback_tls()
     status = call(argv, private, seconds)
     if not raw.exists():
         return status, [], {}
