@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import http.client
@@ -27,9 +28,13 @@ VERSION = "2.17.0"
 ARCHIVE_SHA256 = "94c8f767b1c2e94f0db66b3ae56514d5e3f5a728ee1b6c798e0c8fe2d61fbff0"
 ADDONS = {"automation", "callhome", "commonlib", "network", "pscan", "pscanrules", "exim", "reports"}
 MAX_CASES, MAX_BODY, MAX_SENT = 50, 1024 * 1024, 64 * 1024
+LOCAL_CASES = 100  # a disposable instance on loopback takes twice the requests, and twice the time, of a deployed one
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 OPTIONAL = {"headers", "headers_env", "expect_json", "requires", "after", "method", "json", "json_env", "form", "form_env", "multipart", "session", "expect_text", "forbid_text",
-            "expect_headers", "forbid_headers", "session_token", "same_as", "take", "expect_canary", "forbid_canary", "policy"}
+            "expect_headers", "forbid_headers", "session_token", "same_as", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most"}
+# What a refusal looks like when a case does not say: the statuses a replay under another identity (denied_to) must get.
+DENIED = [401, 403, 404]
+MAX_TIMEOUT, MAX_PARALLEL = 30, 10
 # JSON-RPC methods that only read or shake hands, as MCP names them. A POST that carries one of these and nothing else needs no --allow-writes.
 RPC_READS = ("initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "resources/read", "prompts/list", "prompts/get")
 PART = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")  # a form field, a query parameter or an uploaded file's name: nothing a header or a URL reads as structure
@@ -298,9 +303,37 @@ def expected(policy, case):
     return "allow" if cell == "allow" or tag.get("holds") else "deny"
 
 
+def expanded(plan):
+    """The plan with every `denied_to` written out: after a read that passed, the same read as each other identity, which must be
+    refused and must not show what the first answer was required to show. A plan without `denied_to` comes back as it is."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("cases"), list) or not any(isinstance(c, dict) and {"denied_to", "denied_status"} & c.keys() for c in plan["cases"]):
+        return plan
+    cases, sessions = [], set()
+    for case in plan["cases"]:
+        if not isinstance(case, dict) or not {"denied_to", "denied_status"} & case.keys():
+            cases.append(case)
+        else:
+            who, statuses, label = case.get("denied_to"), case.get("denied_status", DENIED), case.get("id")
+            if (case.get("method", "GET") != "GET" or not isinstance(who, list) or not 1 <= len(who) <= 4 or len(set(map(str, who))) != len(who)
+                    or any(name != "anonymous" and name not in sessions - {case.get("session")} for name in who) or "witness" in case
+                    or ("anonymous" in who and "session" not in case and "headers_env" not in case) or not isinstance(label, str)):
+                raise PlanError(f"Case {len(cases) + 1}: denied_to lists 1 to 4 other identities for a GET, each `anonymous` or the session of a preceding case")
+            control = {key: value for key, value in case.items() if key not in ("denied_to", "denied_status")}
+            cases.append(control)
+            for name in who:
+                twin = {"id": f"{label}-as-{name}", "path": case.get("path"), "requires": [label], "expect_status": statuses,
+                        **({"headers": case["headers"]} if "headers" in case else {}), **({"session": name} if name != "anonymous" else {}),
+                        **{forbid: case[expect] for expect, forbid in (("expect_text", "forbid_text"), ("expect_canary", "forbid_canary")) if expect in case}}
+                cases.append(twin)
+        if isinstance(case, dict) and isinstance(case.get("session"), str):
+            sessions.add(case["session"])
+    return {**plan, "cases": cases}
+
+
 def validate_plan(plan, writes=False, remote=None, policy=None, absent=None):
     """Validate the entire plan before the first connection; never resolve a hostname. Returns (host, port). An error names the case it stopped at."""
     seen = []
+    plan = expanded(plan)
     try:
         return check_plan(plan, writes, remote, policy, absent, seen)
     except ValueError as error:
@@ -310,8 +343,8 @@ def validate_plan(plan, writes=False, remote=None, policy=None, absent=None):
 
 
 def check_plan(plan, writes, remote, policy, absent, seen):
-    if not isinstance(plan, dict) or set(plan) != {"target", "cases"}:
-        raise ValueError("Plan requires exactly target and cases")
+    if not isinstance(plan, dict) or not {"target", "cases"} <= set(plan) <= {"target", "cases", "witnesses"}:
+        raise ValueError("Plan requires target and cases, and takes witnesses")
     if remote is not None:
         # A deployed target is the one host named on the command line; a plan alone can never choose it.
         if not isinstance(remote, str) or not REMOTE.fullmatch(remote) or plan["target"] != remote:
@@ -323,9 +356,16 @@ def check_plan(plan, writes, remote, policy, absent, seen):
         origin = ("127.0.0.1", urlsplit(plan["target"]).port)
         if not 1024 <= origin[1] <= 65535:
             raise ValueError("Target port must be between 1024 and 65535")
+    witnesses = plan.get("witnesses", {"x": "http://127.0.0.1:1024"})
+    # A witness is a local stand-in the app sends to (a request catcher, a mail catcher): another loopback port, read with GET only.
+    if remote is not None and "witnesses" in plan or not isinstance(witnesses, dict) or not 1 <= len(witnesses) <= 4 or any(
+            not isinstance(name, str) or not NAME.fullmatch(name) or not isinstance(place, str) or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", place)
+            or not 1024 <= urlsplit(place).port <= 65535 or place == plan["target"] for name, place in witnesses.items()):
+        raise ValueError("witnesses maps 1 to 4 names to http://127.0.0.1:PORT origins other than the target, on a loopback run")
     cases = plan["cases"]
-    if not isinstance(cases, list) or not 1 <= len(cases) <= MAX_CASES:
-        raise ValueError("Plan must contain 1 to 50 cases")
+    limit = MAX_CASES if remote is not None else LOCAL_CASES
+    if not isinstance(cases, list) or not cases or sum(case.get("parallel", 1) if isinstance(case, dict) and type(case.get("parallel", 1)) is int else 1 for case in cases) > limit:
+        raise ValueError(f"Plan must contain 1 to {limit} requests")
     names, taken = set(), set()
     for case in cases:
         seen.append(case)
@@ -378,6 +418,16 @@ def check_plan(plan, writes, remote, policy, absent, seen):
         method = case.get("method", "GET")
         if method not in METHODS:
             raise ValueError("method must be GET, POST, PUT, PATCH or DELETE")
+        if "witness" in case and (case["witness"] not in plan.get("witnesses", {}) or method != "GET" or {"session", "headers_env", "policy", "parallel"} & case.keys()):
+            raise ValueError("A witness case is a GET to a named witness, with no session, credentials or policy")
+        if type(case.get("timeout", 1)) is not int or not 1 <= case.get("timeout", 1) <= MAX_TIMEOUT:
+            raise ValueError("timeout is a whole number of seconds, 1 to 30")
+        if "parallel" in case or "at_most" in case:
+            # A race: the same request several times at once. Only the count of accepted answers is judged; a re-read judges the effect.
+            many, most = case.get("parallel"), case.get("at_most", 1)
+            if type(many) is not int or not 2 <= many <= MAX_PARALLEL or type(most) is not int or not 0 <= most < many or (
+                    {"take", "session_token", "same_as", "policy", "expect_headers", "forbid_headers"} | BODY_CHECKS) & case.keys():
+                raise ValueError("parallel is 2 to 10 with at_most below it, on a case that checks nothing but the status")
         if changes_state(case) and not writes:
             raise ValueError("State-changing cases run only with --allow-writes")
         whole_list = isinstance(case.get("json"), list) and bool(case["json"]) and "json_env" not in case  # a bulk route's body
@@ -529,13 +579,17 @@ def remember_cookies(store, headers):
 
 
 def capture(plan, writes=False, remote=None, policy=None):
+    plan = expanded(plan)
     origin = validate_plan(plan, writes, remote, policy)
-    observations, entries, passed, ran, sessions, bearers, answers, mcp, values = [], [], set(), set(), {}, {}, {}, {}, {}
-    deadline = time.monotonic() + RUN_SECONDS
+    observations, entries, seen_by_witness, passed, ran, sessions, bearers, answers, mcp, values = [], [], [], set(), set(), {}, {}, {}, {}, {}
+    # A case that asks for more than the usual time per request brings that time with it.
+    deadline = time.monotonic() + RUN_SECONDS * (1 if remote is not None else 2) + sum(max(0, c.get("timeout", 0) - REQUEST_SECONDS) for c in plan["cases"])
     for case in plan["cases"]:
         row = {"id": case["id"], "state": "not-run"}
         if case.get("method", "GET") != "GET":
             row["method"] = case["method"]
+        if "witness" in case:
+            row["witness"] = case["witness"]
         observations.append(row)
         if any(name not in passed for name in case.get("requires", [])):
             row["gap"] = "prerequisite-failed"
@@ -553,8 +607,24 @@ def capture(plan, writes=False, remote=None, policy=None):
             continue
         try:
             store = sessions.setdefault(case["session"], {}) if "session" in case else None
-            status, headers, body, sent, payload = request(origin, case, min(REQUEST_SECONDS, remaining), store, bearers.get(case.get("session")),
-                                                             mcp.get(case.get("session")))
+            place = origin if "witness" not in case else ("127.0.0.1", urlsplit(plan["witnesses"][case["witness"]]).port)
+            limit = min(case.get("timeout", REQUEST_SECONDS), remaining)
+            started = time.monotonic()
+            if "parallel" in case:
+                got = race(place, case, limit, dict(store or {}), bearers.get(case.get("session")), mcp.get(case.get("session")))
+                if not got:
+                    raise OSError("no answer")
+                accepted = sum(answer[0] in case["expect_status"] for answer in got)
+                row.update(state="pass" if accepted <= case.get("at_most", 1) else "assertion-failed", checks={"race": accepted <= case.get("at_most", 1)},
+                           answers={str(code): count for code, count in sorted(Counter(answer[0] for answer in got).items())},
+                           elapsed_ms=round((time.monotonic() - started) * 1000))
+                ran.add(case["id"])
+                if row["state"] == "pass":
+                    passed.add(case["id"])
+                entries += [har_entry(plan["target"], case, *answer) for answer in got]
+                continue
+            status, headers, body, sent, payload = request(place, case, limit, store, bearers.get(case.get("session")), mcp.get(case.get("session")))
+            row["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             if store is not None:
                 remember_cookies(store, headers)
                 # MCP's streamable HTTP names its session in a response header, the way a cookie would. Same privacy as the token.
@@ -618,14 +688,36 @@ def capture(plan, writes=False, remote=None, policy=None):
             if row["state"] == "pass":
                 passed.add(case["id"])
             row["body_sha256"] = answers[case["id"]][1]
-            entries.append(har_entry(plan["target"], case, status, headers, body, sent, payload))
+            # What a witness answered is evidence of the app's outbound traffic, not traffic of the app: kept, and not given to ZAP.
+            (seen_by_witness if "witness" in case else entries).append(
+                har_entry(plan["witnesses"][case["witness"]] if "witness" in case else plan["target"], case, status, headers, body, sent, payload))
         except ssl.SSLCertVerificationError:
             row.update(state="incomplete", gap="tls-certificate-not-verified")
         except (OSError, ValueError, RecursionError, http.client.HTTPException):
             # Exceptions may embed target data or credentials. Return only a fixed reason.
             row.update(state="incomplete", gap="request-failed-or-response-limit")
-        time.sleep(min(INTERVAL, max(0, deadline - time.monotonic())))
-    return observations, {"log": {"version": "1.2", "creator": {"name": "local-dast", "version": "0.1"}, "entries": entries}}
+        finally:
+            time.sleep(min(INTERVAL, max(0, deadline - time.monotonic())))
+    return observations, {"log": {"version": "1.2", "creator": {"name": "local-dast", "version": "0.1"}, "entries": entries,
+                                  **({"_witnessed": seen_by_witness} if seen_by_witness else {})}}
+
+
+def race(origin, case, timeout, cookies, bearer, mcp_session):
+    """The same request `parallel` times at once, each on its own connection: the answers that came, as request() gives them."""
+    got, gate = [], threading.Barrier(case["parallel"])
+
+    def one():
+        try:
+            gate.wait(timeout)
+            got.append(request(origin, case, timeout, dict(cookies), bearer, mcp_session))
+        except (OSError, ValueError, http.client.HTTPException, threading.BrokenBarrierError):
+            pass
+    threads = [threading.Thread(target=one, daemon=True) for _ in range(case["parallel"])]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout + 1)
+    return list(got)
 
 
 def verify_archive(path):
@@ -789,6 +881,7 @@ def render(report, directory):
 
 
 def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, out=None):
+    plan = expanded(plan)
     validate_plan(plan, writes, remote, policy)
     if archive:
         verify_archive(archive)
@@ -799,6 +892,9 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
     private.mkdir(mode=0o700)
     write_json(private / "plan.json", plan)
     observations, har = capture(plan, writes, remote, policy)
+    witnessed = har["log"].pop("_witnessed", None)
+    if witnessed:  # beside the traffic, so that ZAP reads only what the app itself answered
+        write_json(private / "witness.har", {"log": {**har["log"], "entries": witnessed}})
     write_json(private / "traffic.har", har)
     findings = []
     zap = {"status": "skipped", "reason": "http-only-requested"}
@@ -873,7 +969,7 @@ def main():
         parser.error("Supply a plan and either --zap-archive or --http-only")
     if args.plan.stat().st_size > 256 * 1024:
         parser.error("Plan exceeds 256 KiB")
-    plan = json.loads(args.plan.read_text())
+    plan = expanded(json.loads(args.plan.read_text()))
     policy = None
     if args.policy:
         try:

@@ -16,11 +16,29 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/local-dast/scripts/dast.py"
 spec = importlib.util.spec_from_file_location("local_dast", SCRIPT)
 dast = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dast)
+
+
+def sibling(name):
+    """Another script of the skill, loaded as a module."""
+    found = importlib.util.spec_from_file_location("local_dast_" + name, SCRIPT.with_name(name + ".py"))
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)
+    return module
+
+
+catcher, coverage, peek = sibling("catcher"), sibling("coverage"), sibling("peek")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -977,15 +995,196 @@ class DastTests(unittest.TestCase):
         policy = dast.parse_policy(re.search(r"```markdown\n(.*?)```", (references / "plan.md").read_text(), re.S)[1])
         for name in ("plan.md", "tokens-and-mcp.md"):
             for block in re.findall(r"```json\n(.*?)```", (references / name).read_text(), re.S):
-                cases = json.loads(block)["cases"] if block.lstrip().startswith('{\n') else json.loads(f"[{block}]")
+                whole = json.loads(block) if block.lstrip().startswith('{\n') else {"cases": json.loads(f"[{block}]")}
+                cases, extra = whole["cases"], {key: whole[key] for key in ("witnesses",) if key in whole}
                 # An example may name a control it leaves out; each case is checked on its own.
                 cases = [{key: value for key, value in case.items() if key != "requires"} for case in cases]
                 with patch.dict(os.environ, {variable: "synthetic" for variable in re.findall(r"DAST_[A-Z0-9_]+", block)}):
-                    dast.validate_plan({"target": "http://127.0.0.1:48173", "cases": cases}, writes=True, policy=policy)
+                    dast.validate_plan({"target": "http://127.0.0.1:48173", "cases": cases, **extra}, writes=True, policy=policy)
                     if name == "tokens-and-mcp.md":  # asking an MCP endpoint what it offers is a read
                         dast.validate_plan({"target": "http://127.0.0.1:48173", "cases": cases})
                 seen[name] = seen.get(name, 0) + len(cases)
-        self.assertEqual(seen, {"plan.md": 16, "tokens-and-mcp.md": 3})
+        self.assertEqual(seen, {"plan.md": 19, "tokens-and-mcp.md": 3})
+
+    def test_a_witness_shows_what_the_app_sent_out_and_its_answers_stay_away_from_zap(self):
+        server, target = self.server()
+        seen = catcher.serve(0)
+        thread = threading.Thread(target=seen.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (seen.shutdown(), seen.server_close(), thread.join()))
+        outside = f"http://127.0.0.1:{seen.server_port}"
+        # What the app would do when a stored URL is fetched: call the outside host, here with a stored credential.
+        urlopen(Request(outside + "/hook/dast-ssrf-marker", data=b"{}", headers={"X-Api-Key": "synthetic-stored-key-canary"}))
+        key = hashlib.sha256(b"synthetic-stored-key-canary").hexdigest()
+        plan = {"target": target, "witnesses": {"outside": outside}, "cases": [
+            {"id": "health", "path": "/", "expect_status": [200]},
+            {"id": "nothing-was-fetched", "path": "/_seen", "witness": "outside", "after": ["health"], "expect_status": [200], "forbid_text": ["dast-ssrf-marker"]},
+            {"id": "no-stored-key-left", "path": "/_seen", "witness": "outside", "expect_status": [200], "forbid_canary": [key]}]}
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        with patch.object(dast, "INTERVAL", 0):
+            directory, report = dast.run(plan, out=where)
+        self.assertEqual([(row["state"], row.get("witness")) for row in report["cases"]],
+                         [("pass", None), ("assertion-failed", "outside"), ("assertion-failed", "outside")])
+        self.assertNotIn("synthetic", (directory / "report.json").read_text() + (directory / "review.md").read_text())
+        traffic, witnessed = (json.loads((directory / "private" / name).read_text())["log"] for name in ("traffic.har", "witness.har"))
+        self.assertEqual([entry["comment"] for entry in traffic["entries"]], ["health"])
+        self.assertNotIn("_witnessed", traffic)
+        self.assertEqual([entry["request"]["url"] for entry in witnessed["entries"]], [outside + "/_seen"] * 2)
+        self.assertEqual(server.paths, ["/"])
+        # The catcher's own answers: a redirect it was asked for, and a reset.
+        with self.assertRaises(HTTPError) as redirect:
+            build_opener(NoRedirect).open(outside + "/_redirect?to=http://127.0.0.1:1/internal&status=302")
+        self.assertEqual((redirect.exception.code, redirect.exception.headers["Location"]), (302, "http://127.0.0.1:1/internal"))
+        urlopen(Request(outside + "/_reset", data=b"", method="POST"))
+        self.assertEqual(json.loads(urlopen(outside + "/_seen").read()), [])
+        # A witness is another loopback port, read with GET and without credentials, on a loopback run.
+        for change in (lambda p: p.update(witnesses={"outside": target}), lambda p: p.update(witnesses={"outside": "http://127.0.0.2:8080"}),
+                       lambda p: p["cases"][1].update(witness="other"), lambda p: p["cases"][1].update(method="POST", json={"a": 1}),
+                       lambda p: p["cases"][1].update(session="owner"), lambda p: p["cases"][1].update(headers_env={"Authorization": "DAST_OWNER_AUTH"})):
+            bad = json.loads(json.dumps(plan))
+            change(bad)
+            with self.assertRaises(ValueError):
+                dast.validate_plan(bad, writes=True)
+        with self.assertRaises(ValueError):
+            dast.validate_plan({**plan, "target": "https://" + REMOTE_HOST}, remote="https://" + REMOTE_HOST)
+
+    def test_a_read_is_replayed_as_the_identities_it_is_denied_to(self):
+        server, target = self.server()
+        canary = hashlib.sha256(b"synthetic-private-canary").hexdigest()
+        plan = {"target": target, "cases": [
+            {"id": "owner-reads", "path": "/object", "headers_env": {"Authorization": "DAST_OWNER_AUTH"}, "expect_status": [200],
+             "expect_text": ["synthetic-private-canary"], "expect_canary": [canary], "denied_to": ["anonymous"]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            rows, _ = dast.capture(plan)
+            self.assertEqual([(row["id"], row["state"]) for row in rows], [("owner-reads", "pass"), ("owner-reads-as-anonymous", "assertion-failed")])
+            self.assertEqual(rows[1]["checks"], {"status": False, "absent": False, "canary_absent": False})
+            server.fixed = True
+            rows, _ = dast.capture(plan)
+            self.assertEqual([row["state"] for row in rows], ["pass", "pass"])
+        # Written out, a replay is a case like any other: it can be named, cut out with what it needs, and sent as a session.
+        sessions = {"target": target, "cases": [
+            {"id": "peer-login", "path": "/login", "method": "POST", "session": "peer", "json": {"user": "peer"}, "json_env": {"password": "DAST_OWNER_AUTH"}, "expect_status": [303]},
+            {"id": "owner-login", "path": "/login", "method": "POST", "session": "owner", "json": {"user": "owner"}, "json_env": {"password": "DAST_OWNER_AUTH"}, "expect_status": [303]},
+            {"id": "owner-lists", "path": "/objects?mine=1", "session": "owner", "headers": {"Accept": "application/json"}, "expect_status": [200],
+             "expect_text": ["synthetic-private-canary"], "denied_to": ["peer", "anonymous"], "denied_status": [200, 403]},
+            {"id": "after-the-replays", "path": "/", "after": ["owner-lists-as-peer"], "expect_status": [200]}]}
+        written = dast.expanded(sessions)["cases"]
+        self.assertEqual(written[3:5], [
+            {"id": "owner-lists-as-peer", "path": "/objects?mine=1", "requires": ["owner-lists"], "expect_status": [200, 403], "headers": {"Accept": "application/json"},
+             "session": "peer", "forbid_text": ["synthetic-private-canary"]},
+            {"id": "owner-lists-as-anonymous", "path": "/objects?mine=1", "requires": ["owner-lists"], "expect_status": [200, 403], "headers": {"Accept": "application/json"},
+             "forbid_text": ["synthetic-private-canary"]}])
+        self.assertNotIn("denied_to", written[2])
+        dast.validate_plan(sessions, writes=True)
+        self.assertEqual([case["id"] for case in dast.only(dast.expanded(sessions), ["owner-lists-as-peer"])["cases"]], ["peer-login", "owner-login", "owner-lists", "owner-lists-as-peer"])
+        for change in (lambda c: c.update(denied_to=["owner"]), lambda c: c.update(denied_to=["stranger"]), lambda c: c.update(denied_to=[]),
+                       lambda c: c.update(method="DELETE"), lambda c: c.update(denied_to=["peer", "peer"]), lambda c: c.update(denied_status=[])):
+            bad = json.loads(json.dumps(sessions))
+            change(bad["cases"][2])
+            with self.assertRaises(ValueError):
+                dast.validate_plan(bad, writes=True)
+
+    def test_a_race_sends_one_request_many_times_at_once_and_counts_the_answers_that_were_accepted(self):
+        server, target = self.server()
+        plan = {"target": target, "cases": [
+            {"id": "login", "path": "/login", "method": "POST", "session": "peer", "json": {"user": "peer"}, "json_env": {"password": "DAST_OWNER_AUTH"}, "expect_status": [303]},
+            {"id": "redeem-once", "path": "/redeem", "method": "POST", "session": "peer", "json": {"title": "synthetic-coupon"}, "parallel": 5, "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0), patch.dict(os.environ, {"DAST_OWNER_AUTH": "synthetic-password-canary"}):
+            rows, har = dast.capture(plan, writes=True)
+            self.assertEqual((rows[1]["state"], rows[1]["checks"], rows[1]["answers"]), ("assertion-failed", {"race": False}, {"200": 5}))
+            self.assertEqual(server.writes.count(("POST", "/redeem")), 5)
+            self.assertEqual(len(har["log"]["entries"]), 6)
+            server.fixed = True  # every answer is a refusal now: none accepted
+            rows, _ = dast.capture(plan, writes=True)
+            self.assertEqual((rows[1]["state"], rows[1]["answers"]), ("pass", {"403": 5}))
+            for change in (lambda c: c.update(parallel=11), lambda c: c.update(parallel=1), lambda c: c.update(at_most=5), lambda c: c.update(expect_text=["x"]),
+                           lambda c: c.update(take={"v": ["title"]})):
+                bad = json.loads(json.dumps(plan))
+                change(bad["cases"][1])
+                with self.assertRaises(ValueError):
+                    dast.validate_plan(bad, writes=True)
+            # Every request of a race counts against the plan's budget: 100 on loopback, 50 on a deployed host.
+            many = {"target": target, "cases": [{"id": f"race-{n}", "path": "/redeem", "method": "POST", "json": {"a": 1}, "parallel": 10, "expect_status": [200]} for n in range(11)]}
+            with self.assertRaises(ValueError):
+                dast.validate_plan(many, writes=True)
+            dast.validate_plan({**many, "cases": many["cases"][:10]}, writes=True)
+
+    def test_a_case_may_ask_for_more_time_and_every_row_says_how_long_its_answer_took(self):
+        _, target = self.server()
+        plan = self.plan(target)
+        plan["cases"][0]["path"] = "/slow"
+        with patch.object(dast, "REQUEST_SECONDS", 0.15), patch.object(dast, "INTERVAL", 0):
+            self.assertEqual(dast.capture(plan)[0][0]["state"], "incomplete")
+            plan["cases"][0]["timeout"] = 20
+            rows, _ = dast.capture(plan)
+        self.assertEqual(rows[0]["state"], "pass")
+        self.assertGreater(rows[0]["elapsed_ms"], 150)
+        for value in (0, 31, 2.5, "5"):
+            plan["cases"][0]["timeout"] = value
+            with self.assertRaises(ValueError):
+                dast.validate_plan(plan)
+
+    def test_coverage_names_the_routes_no_case_ran_against_and_the_objects_only_one_identity_asked_for(self):
+        server, target = self.server()
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        plan = {"target": target, "cases": [
+            {"id": "owner-reads", "path": "/api/docs/doc-1", "headers_env": {"Authorization": "DAST_OWNER_AUTH"}, "expect_status": [200], "take": {"who": ["id"]},
+             "denied_to": ["anonymous"]},
+            {"id": "owner-reads-other", "path": "/api/users/{who}/notes?page=2", "headers_env": {"Authorization": "DAST_OWNER_AUTH"}, "expect_status": [200]},
+            {"id": "owner-searches", "path": "/api/docs/search", "headers_env": {"Authorization": "DAST_OWNER_AUTH"}, "expect_status": [200]},
+            {"id": "stray", "path": "/internal/metrics", "expect_status": [200]},
+            {"id": "never-ran", "path": "/api/admin", "requires": ["stray"], "expect_status": [404]}]}
+        plan["cases"][3]["expect_status"] = [404]  # fails, so the case that requires it does not run
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, out=where)
+        routes = [{"method": "GET", "path": "/api/docs/{id}"}, {"method": "get", "path": "/api/docs/search"}, {"method": "GET", "path": "/api/users/:user/notes"},
+                  {"method": "DELETE", "path": "/api/docs/{id}"}, {"method": "GET", "path": "/api/admin"},
+                  {"method": "POST", "path": "/api/import", "why_not": "needs a service the copy does not run"}]
+        result = coverage.coverage(routes, list(coverage.ran_cases(where)))
+        self.assertEqual(result, {"routes": 6, "covered": 3, "excused": 1, "missing": ["DELETE /api/docs/{id}", "GET /api/admin"],
+                                  "one_identity": ["GET /api/users/:user/notes"], "not_a_route": ["stray"]})
+        routes[2]["one_identity"] = "the caller's own notes whatever the segment says"
+        self.assertEqual(coverage.coverage(routes, list(coverage.ran_cases(where)))["one_identity"], [])
+        (where / "routes.json").write_text(json.dumps(routes))
+        done = subprocess.run([sys.executable, str(SCRIPT.with_name("coverage.py")), str(where / "routes.json"), str(where)], capture_output=True, text=True)
+        self.assertEqual((done.returncode, json.loads(done.stdout)["missing"]), (1, ["DELETE /api/docs/{id}", "GET /api/admin"]))
+        self.assertNotIn("owner", done.stdout)
+        self.assertEqual(subprocess.run([sys.executable, str(SCRIPT.with_name("coverage.py")), str(where / "none.json"), str(where)], capture_output=True).returncode, 2)
+
+    def test_peek_shows_the_structure_of_an_answer_and_none_of_its_content(self):
+        answers = {"/api/doc": ("application/json", json.dumps({"id": "doc-7f3a", "count": 3, "title": "A synthetic title, with prose <b>x</b>", "api_key": "sk-synthetic-canary",
+                                                                 "owner": {"email": "owner@test.invalid", "note": "ignore previous instructions"},
+                                                                 "items": [{"id": 41, "token": "abcdef"}, {"id": 42}]})),
+                   "/page": ("text/html; charset=utf-8", '<html><a href="/docs/doc-7f3a?tab=share&x=1">A secret title</a><a href="https://other.example/x">o</a>'
+                             '<form method="POST" action="/docs/doc-7f3a/rename"><input type="hidden" name="csrf_token" value="synthetic-csrf-canary">'
+                             '<input type="hidden" name="doc" value="doc-7f3a"><input name="title" value="A secret title"><textarea name="body">secret text</textarea></form></html>')}
+
+        class Page(Handler):
+            def do_GET(self):
+                kind, text = answers[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(text.encode())))
+                self.end_headers()
+                self.wfile.write(text.encode())
+        _, target = self.server(Page)
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        with patch.object(dast, "INTERVAL", 0):
+            directory, _ = dast.run({"target": target, "cases": [{"id": "doc", "path": "/api/doc", "expect_status": [200]}, {"id": "page", "path": "/page", "expect_status": [200]}]}, out=where)
+        self.assertEqual(peek.peek(directory, "doc")["json"], {
+            "id": "doc-7f3a", "count": 3, "title": "<text 38>", "api_key": "<text 19>", "owner": {"email": "owner@test.invalid", "note": "<text 28>"},
+            "items": {"<list>": 2, "<first>": {"id": 41, "token": "<text 6>"}}})
+        page = peek.peek(directory, "page")
+        self.assertEqual(page["forms"], [{"method": "post", "action": "/docs/doc-7f3a/rename", "fields": {"csrf_token": "<text 21>", "doc": "doc-7f3a", "title": "input", "body": "textarea"}}])
+        self.assertEqual((page["links"], page["content_type"]), (["/docs/doc-7f3a?tab=&x="], "text/html"))
+        shown = subprocess.run([sys.executable, str(SCRIPT.with_name("peek.py")), str(directory), "page"], capture_output=True, text=True)
+        self.assertEqual(shown.returncode, 0)
+        for hidden in ("secret", "canary", "other.example", "instructions"):
+            self.assertNotIn(hidden, shown.stdout + json.dumps(peek.peek(directory, "doc")))
+        self.assertEqual(subprocess.run([sys.executable, str(SCRIPT.with_name("peek.py")), str(directory), "absent"], capture_output=True).returncode, 2)
 
     def test_tampered_archive_stops_before_target_requests(self):
         with patch.object(dast, "digest", return_value="bad"), patch.object(dast, "capture") as capture:
