@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import signal
 import socket
 import ssl
@@ -184,6 +185,8 @@ def filled(case, values):
             return {key: fill(item, shape) for key, item in value.items()}
         if isinstance(value, list):
             return [fill(item, shape) for item in value]
+        if isinstance(value, str) and not WHOLE.match(value) and "run" in values:
+            return value.replace("{run}", str(values["run"]))  # a name of the run's own: "dast-peer-{run}"
         return shape(values[value[1:-1]]) if isinstance(value, str) and WHOLE.match(value) else value
     case = dict(case, path=REFERENCE.sub(lambda match: str(values[match.group(1)]), case["path"]))
     if "headers" in case:
@@ -366,7 +369,7 @@ def check_plan(plan, writes, remote, policy, absent, seen):
     limit = MAX_CASES if remote is not None else LOCAL_CASES
     if not isinstance(cases, list) or not cases or sum(case.get("parallel", 1) if isinstance(case, dict) and type(case.get("parallel", 1)) is int else 1 for case in cases) > limit:
         raise ValueError(f"Plan must contain 1 to {limit} requests")
-    names, taken = set(), set()
+    names, taken = set(), {"run"}  # {run} is the run's own tag: new in every run, so a name made with it meets nothing left behind
     for case in cases:
         seen.append(case)
         required = {"id", "path", "expect_status"}
@@ -579,10 +582,11 @@ def remember_cookies(store, headers):
                 store.pop(name, None)
 
 
-def capture(plan, writes=False, remote=None, policy=None):
+def capture(plan, writes=False, remote=None, policy=None, tag=None):
     plan = expanded(plan)
     origin = validate_plan(plan, writes, remote, policy)
-    observations, entries, seen_by_witness, passed, ran, sessions, bearers, answers, mcp, values = [], [], [], set(), set(), {}, {}, {}, {}, {}
+    observations, entries, seen_by_witness, passed, ran, sessions, bearers, answers, mcp = [], [], [], set(), set(), {}, {}, {}, {}
+    values = {"run": tag or secrets.token_hex(3)}
     # A case that asks for more than the usual time per request brings that time with it.
     deadline = time.monotonic() + RUN_SECONDS * (1 if remote is not None else 2) + sum(max(0, c.get("timeout", 0) - REQUEST_SECONDS) for c in plan["cases"])
     for case in plan["cases"]:
@@ -892,7 +896,8 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
     private = directory / "private"
     private.mkdir(mode=0o700)
     write_json(private / "plan.json", plan)
-    observations, har = capture(plan, writes, remote, policy)
+    tag = secrets.token_hex(3)
+    observations, har = capture(plan, writes, remote, policy, tag)
     witnessed = har["log"].pop("_witnessed", None)
     if witnessed:  # beside the traffic, so that ZAP reads only what the app itself answered
         write_json(private / "witness.har", {"log": {**har["log"], "entries": witnessed}})
@@ -919,7 +924,7 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
              ["No crawler, browser execution, active vulnerability scan or TLS.",
               "Loopback scoping does not sandbox the application or prevent its outbound connections."])
     report = {"schema_version": 1, "status": "incomplete" if incomplete else "candidates" if failed else "no-candidates",
-              "target": "remote" if remote else "loopback",
+              "target": "remote" if remote else "loopback", "run_tag": tag,
               "cases": observations, "findings": findings, "zap": zap, **({"incomplete_because": reasons} if reasons else {}),
               "coverage_gaps": ["Only the explicitly listed requests were sent; redirects were not followed.",
                                 "Authentication and access policy are covered only by explicit identity and access assertions.", *scope],

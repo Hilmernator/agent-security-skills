@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Which of the app's routes the runs so far have exercised, and which they have not. Python 3.10+.
 
-  coverage.py <routes.json> <out folder>
+  coverage.py <routes.json> <out folder> [questions.json]
 
 routes.json is the Routes list of step 3, one object per route the instance serves:
 
@@ -18,7 +18,16 @@ ran (it got an answer) and its method and path fit the route. Prints one JSON ob
   not_a_route     cases that ran against a path no route fits: the list is short of a route
   covered, excused, routes: counts
 
-Exit 0 when `missing`, `one_identity` and `not_a_route` are empty, 1 otherwise, 2 when the input cannot be read.
+questions.json answers every question of step 4 (the list is QUESTIONS below), each with the cases that asked it or with
+the reason the app gives it nothing to ask:
+
+  {"id-in-body": {"cases": ["peer-moves-list-to-own-team", "list-still-owners"]},
+   "race": {"why_not": "nothing is single-use and no request spends a balance"}}
+
+  unanswered      questions with no entry, or an entry with neither cases nor `why_not`
+  unasked         questions whose cases did not run in any run under the out folder
+
+Exit 0 when all five lists are empty, 1 otherwise, 2 when the input cannot be read.
 It reads the private plans for methods, paths and identity labels only, and prints none of their values.
 """
 import json
@@ -26,6 +35,24 @@ from pathlib import Path
 import re
 import sys
 
+# The questions of step 4. Every one is asked of this app, or the plan says why the app gives it nothing to ask.
+QUESTIONS = {
+    "id-in-body": "a write that names another object in its body or query (an owner, a parent, a tenant, a nested item), sent with another tenant's id",
+    "field-not-yours": "a write that sets a field its caller may not set (a role, a flag, an owner)",
+    "role-below": "a route meant for a role or permission, sent by the identity just below it",
+    "more-than-allowed": "an answer that holds more of a record than its caller may see",
+    "stored-markup": "stored text read back in a page the server renders and in a mail it sends",
+    "query-text": "a sort, filter or search value, or a name a directory looks up, that reaches a query",
+    "sign-in": "sign-in: an empty password, the same answer and time for an unknown account, the limit, the session after sign-out",
+    "reset": "password reset and invitations: the token's life, reuse, the link's host, the answer for an unknown address",
+    "outbound": "what the app sends out: a server-side fetch, a stored credential and a changed address, who may make it send",
+    "browser": "redirect targets, cross-origin answers, CSRF on a cookie session",
+    "upload": "uploads: size, type, served content type, whose object",
+    "race": "something single-use or a balance, sent several times at once",
+    "published-secrets": "a key, password or token the project publishes in its example configuration",
+    "model-and-tools": "model, tool and agent flows",
+    "tokens": "bearer tokens from an identity provider, API keys of one surface sent to another, an MCP endpoint",
+}
 PARAMETER = re.compile(r"\{[^/]*\}|:[A-Za-z_][A-Za-z0-9_]*|<[^/]*>")
 
 
@@ -71,8 +98,17 @@ def coverage(routes, cases):
             "missing": missing, "one_identity": alone, "not_a_route": sorted(stray)}
 
 
+def questions(answers, ran):
+    """The questions nobody answered, and those whose cases never ran."""
+    if not isinstance(answers, dict) or any(not isinstance(entry, dict) for entry in answers.values()):
+        raise ValueError
+    unanswered = [name for name in QUESTIONS if not (answers.get(name, {}).get("cases") or answers.get(name, {}).get("why_not"))]
+    unasked = [name for name in QUESTIONS if answers.get(name, {}).get("cases") and not set(answers[name]["cases"]) & ran]
+    return {"unanswered": unanswered, "unasked": unasked}
+
+
 def main(argv):
-    if len(argv) != 3:
+    if len(argv) not in (3, 4):
         print(__doc__)
         return 2
     try:
@@ -81,12 +117,13 @@ def main(argv):
                 not isinstance(route, dict) or not isinstance(route.get("method"), str) or not isinstance(route.get("path"), str)
                 or not route["path"].startswith("/") or set(route) - {"method", "path", "why_not", "one_identity", "who"} for route in routes):
             raise ValueError
-        result = coverage(routes, list(ran_cases(argv[2])))
+        cases = list(ran_cases(argv[2]))
+        result = {**coverage(routes, cases), **questions(json.loads(Path(argv[3]).read_text()) if len(argv) == 4 else {}, {case[3] for case in cases})}
     except (OSError, ValueError, KeyError, TypeError):
-        print(json.dumps({"status": "unreadable", "error": "routes.json is a nonempty list of {method, path} with optional who, why_not and one_identity; the folder holds dast.py runs"}))
+        print(json.dumps({"status": "unreadable", "error": "routes.json is a nonempty list of {method, path} with optional who, why_not and one_identity; questions.json maps a question to {cases} or {why_not}; the folder holds dast.py runs"}))
         return 2
     print(json.dumps(result, indent=1))
-    return 1 if result["missing"] or result["one_identity"] or result["not_a_route"] else 0
+    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "unanswered", "unasked")) else 0
 
 
 if __name__ == "__main__":

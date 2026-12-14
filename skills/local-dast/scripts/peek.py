@@ -4,7 +4,8 @@
   peek.py <run directory> <case id>
 
 Prints one JSON object: the status, the answer's header names, and
-  for a JSON answer   every field with its type; a list shows its length and the shape of its first item
+  for a JSON answer   every field with its type; a list shows its length, the shape of its first item, and of up to 30
+                      items the fields that tell them apart
   for an HTML answer  each form (method, action, field names) and the paths the page links to
 A value is shown only when it is a number, true, false or null, or a short text that could be an id (letters, digits and
 . _ ~ @ - only, at most 40 characters) under a name that does not look like a credential. Everything else is its type and
@@ -23,7 +24,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 PLAIN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~@-]{0,39}\Z")
 SECRET = re.compile(r"pass|secret|token|key|auth|cookie|session|hash|salt|sign|credential|otp|code|nonce|csrf|jwt|bearer", re.I)
-MAX_FIELDS, MAX_DEPTH, MAX_LINKS = 60, 6, 80
+MAX_FIELDS, MAX_DEPTH, MAX_LINKS, MAX_ITEMS = 60, 6, 80, 30
 
 
 def shown(name, value):
@@ -41,7 +42,14 @@ def shape(value, name="", depth=0):
         fields = {key if PLAIN.fullmatch(key) else f"<name {len(key)}>": shape(item, key, depth + 1) for key, item in list(value.items())[:MAX_FIELDS]}
         return {**fields, **({"<more fields>": len(value) - MAX_FIELDS} if len(value) > MAX_FIELDS else {})}
     if isinstance(value, list):
-        return {"<list>": len(value), **({"<first>": shape(value[0], name, depth + 1)} if value and depth < MAX_DEPTH else {})}
+        out = {"<list>": len(value), **({"<first>": shape(value[0], name, depth + 1)} if value and depth < MAX_DEPTH else {})}
+        if len(value) > 1 and all(isinstance(item, dict) for item in value):
+            # Which object is which: of every item, the plain fields that are shown anyway (an id, a slug, a user name).
+            rows = [{key: found for key, found in ((key, shown(key, item[key])) for key in list(item)[:MAX_FIELDS] if not isinstance(item[key], (dict, list)))
+                     if PLAIN.fullmatch(key) and not (isinstance(found, str) and found.startswith("<")) and not isinstance(found, bool) and found is not None}
+                    for item in value[:MAX_ITEMS]]
+            out["<items>"] = [dict(list(row.items())[:6]) for row in rows]
+        return out
     return shown(name, value)
 
 

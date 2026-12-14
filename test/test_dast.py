@@ -1155,6 +1155,35 @@ class DastTests(unittest.TestCase):
         self.assertEqual((done.returncode, json.loads(done.stdout)["missing"]), (1, ["DELETE /api/docs/{id}", "GET /api/admin"]))
         self.assertNotIn("owner", done.stdout)
         self.assertEqual(subprocess.run([sys.executable, str(SCRIPT.with_name("coverage.py")), str(where / "none.json"), str(where)], capture_output=True).returncode, 2)
+        # Every question of step 4 is answered: by cases that ran, or by the reason the app gives it nothing to ask.
+        ran = {case[3] for case in coverage.ran_cases(where)}
+        self.assertEqual(coverage.questions({}, ran), {"unanswered": list(coverage.QUESTIONS), "unasked": []})
+        answers = {name: {"why_not": "the app has none"} for name in coverage.QUESTIONS}
+        answers.update({"id-in-body": {"cases": ["owner-reads"]}, "race": {"cases": ["never-ran"]}, "upload": {}})
+        self.assertEqual(coverage.questions(answers, ran), {"unanswered": ["upload"], "unasked": ["race"]})
+        (where / "questions.json").write_text(json.dumps(answers))
+        done = subprocess.run([sys.executable, str(SCRIPT.with_name("coverage.py")), str(where / "routes.json"), str(where), str(where / "questions.json")], capture_output=True, text=True)
+        self.assertEqual((done.returncode, json.loads(done.stdout)["unanswered"], json.loads(done.stdout)["unasked"]), (1, ["upload"], ["race"]))
+
+    def test_a_name_made_with_the_runs_tag_is_new_in_every_run(self):
+        server, target = self.server()
+        plan = {"target": target, "cases": [
+            {"id": "create", "path": "/users/dast-peer-{run}", "method": "POST", "json": {"title": "dast-doc-{run}", "tags": ["{run}", "x-{run}"]},
+             "expect_status": [200], "expect_text": ["dast-doc-{run}"], "take": {"who": ["changed_by"]}},
+            {"id": "read", "path": "/users/dast-peer-{run}?as={who}", "headers": {"X-Marker": "m-{run}"}, "expect_status": [200]}]}
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        with patch.object(dast, "INTERVAL", 0):
+            tags = [dast.run(plan, writes=True, out=where)[1]["run_tag"] for _ in range(2)]
+        self.assertRegex(tags[0], r"\A[0-9a-f]{6}\Z")
+        self.assertNotEqual(*tags)
+        self.assertEqual(server.paths, [f"/users/dast-peer-{tag}?as=anonymous" for tag in tags])
+        self.assertEqual(server.writes, [("POST", f"/users/dast-peer-{tag}") for tag in tags])
+        sent = json.loads(json.loads((sorted(where.iterdir())[0] / "private" / "traffic.har").read_text())["log"]["entries"][0]["request"]["postData"]["text"])
+        self.assertIn(sent, [{"title": f"dast-doc-{tag}", "tags": [tag, f"x-{tag}"]} for tag in tags])
+        plan["cases"][0]["take"] = {"run": ["changed_by"]}  # the tag is the runner's own name
+        with self.assertRaises(ValueError):
+            dast.validate_plan(plan, writes=True)
 
     def test_peek_shows_the_structure_of_an_answer_and_none_of_its_content(self):
         answers = {"/api/doc": ("application/json", json.dumps({"id": "doc-7f3a", "count": 3, "title": "A synthetic title, with prose <b>x</b>", "api_key": "sk-synthetic-canary",
@@ -1179,7 +1208,7 @@ class DastTests(unittest.TestCase):
             directory, _ = dast.run({"target": target, "cases": [{"id": "doc", "path": "/api/doc", "expect_status": [200]}, {"id": "page", "path": "/page", "expect_status": [200]}]}, out=where)
         self.assertEqual(peek.peek(directory, "doc")["json"], {
             "id": "doc-7f3a", "count": 3, "title": "<text 38>", "api_key": "<text 19>", "owner": {"email": "owner@test.invalid", "note": "<text 28>"},
-            "items": {"<list>": 2, "<first>": {"id": 41, "token": "<text 6>"}}})
+            "items": {"<list>": 2, "<first>": {"id": 41, "token": "<text 6>"}, "<items>": [{"id": 41}, {"id": 42}]}})
         page = peek.peek(directory, "page")
         self.assertEqual(page["forms"], [{"method": "post", "action": "/docs/doc-7f3a/rename", "fields": {"csrf_token": "<text 21>", "doc": "doc-7f3a", "title": "input", "body": "textarea"}}])
         self.assertEqual((page["links"], page["content_type"]), (["/docs/doc-7f3a?tab=&x="], "text/html"))
