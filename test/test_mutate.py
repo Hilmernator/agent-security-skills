@@ -99,6 +99,11 @@ class MutateTests(unittest.TestCase):
         inside = {row["id"].rsplit("-", 1)[1] for row in reports if row["state"] == "assertion-failed"
                   and any(case["id"] == row["id"] and case["path"] == "/hooks" for case in varied)}
         self.assertEqual(inside, {"loopback", "any", "file", "metadata"})  # the hook takes any address; the other kinds only had to not break it
+        # The triage puts what the app acted on first, and names only the markers it sent.
+        ranked = {(row["case"].rsplit("-", 1)[1], row["signal"]) for row in mutate.triage(self.out / "mutated") if row["path"].startswith("/search")}
+        self.assertEqual(ranked, {("markup", "acted"), ("quote", "interpreter")})
+        signals = [row["signal"] for row in mutate.triage(self.out / "mutated")]
+        self.assertEqual(signals, sorted(signals, key=["acted", "interpreter", "status", "breaks on any change"].index))
         quiet = [row for row in reports if row["id"].startswith("m") and any(case["id"] == row["id"] and case["path"].startswith("/items/") for case in varied)]
         self.assertTrue(quiet and all(row["state"] == "pass" for row in quiet), quiet)
 

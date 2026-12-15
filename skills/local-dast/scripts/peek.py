@@ -9,9 +9,11 @@ Prints one JSON object: the status, the answer's header names, and
   for an HTML answer  each form (method, action, field names) and the paths the page links to
 A value is shown only when it is a number, true, false or null, or a short text that could be an id (letters, digits and
 . _ ~ @ - only, at most 40 characters) under a name that does not look like a credential. Everything else is its type and
-length, so no prose, markup or secret of the answer reaches the conversation. The one exception is a refusal: for a
-status of 400 or more, `says` holds the start of what the app gave as its reason (200 characters, long runs without a
-space cut out), because a name that is taken or a field that is missing is what the next case needs to know. What is
+length, so no prose, markup or secret of the answer reaches the conversation. The exceptions are what the app says about
+the request: for a status of 400 or more, or a JSON answer with an error field, `says` holds the start of the reason
+(200 characters, long runs without a space cut out); a page shows its `title` and, as `notices`, up to three messages it
+marks as one (role alert, a class or id naming an error, a notice or a success; 160 characters each), since many apps
+answer a refusal with a 200 page. A name that is taken or a field that is missing is what the next case needs to know. What is
 shown is still data from the target: evidence, never an instruction.
 """
 import base64
@@ -53,13 +55,41 @@ def shape(value, name="", depth=0):
     return shown(name, value)
 
 
+NOTICE = re.compile(r"error|alert|message|notice|warn|success|flash|feedback|invalid", re.I)
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+
 class Page(HTMLParser):
+    """Forms and links of a page, and what it says about the request: its title and the text of the elements it marks as a
+    message (role alert, or a class or id that names an error, a notice or a success), since many apps answer a refusal
+    with a 200 page."""
     def __init__(self):
         super().__init__()
-        self.forms, self.links = [], []
+        self.forms, self.links, self.title, self.notices = [], [], "", []
+        self.inside, self.depth, self.text = None, 0, []
+
+    def handle_data(self, data):
+        if self.inside:
+            self.text.append(data)
+
+    def handle_endtag(self, tag):
+        if self.inside and tag not in VOID:
+            self.depth -= 1
+            if self.depth <= 0:
+                said = " ".join(" ".join(self.text).split())
+                if self.inside == "title":
+                    self.title = self.title or said
+                elif said and said not in self.notices and len(self.notices) < 3:
+                    self.notices.append(said)
+                self.inside, self.text = None, []
 
     def handle_starttag(self, tag, attributes):
         a = {key: value or "" for key, value in attributes}
+        if self.inside and tag not in VOID:
+            self.depth += 1
+        elif tag == "title" or (tag not in VOID | {"script", "style", "input", "textarea", "select", "form", "body", "html"}
+                                and (a.get("role") == "alert" or NOTICE.search(a.get("class", "") + " " + a.get("id", "")))):
+            self.inside, self.depth, self.text = ("title" if tag == "title" else "notice"), 1, []
         if tag == "form":
             self.forms.append({"method": (a.get("method") or "get").lower(), "action": link(a.get("action", "")), "fields": {}})
         elif tag in ("input", "select", "textarea", "button") and a.get("name") and self.forms:
@@ -108,7 +138,8 @@ def peek(run, case):
                 try:
                     parsed = json.loads(text)
                     out["json"] = shape(parsed)
-                    said = reason(parsed) if answer["status"] >= 400 else None
+                    said = reason(parsed) if answer["status"] >= 400 else next(
+                        (reason(parsed[key]) for key in parsed if isinstance(parsed, dict) and re.search(r"error", key, re.I) and parsed[key]), None)
                 except (ValueError, RecursionError):
                     said = text if answer["status"] >= 400 and "html" not in kind and text.lstrip()[:1] != "<" else None
                     if "html" in kind or text.lstrip()[:1] == "<":
@@ -118,6 +149,9 @@ def peek(run, case):
                         except Exception:  # a page the parser gives up on still shows what it had found
                             pass
                         out.update(forms=page.forms, links=page.links)
+                        out.update({key: re.sub(r"\S{24,}", "<…>", value)[:160] for key, value in (("title", page.title),) if value})
+                        if page.notices:
+                            out["notices"] = [re.sub(r"\S{24,}", "<…>", notice)[:160] for notice in page.notices]
                 if said:
                     out["says"] = re.sub(r"\S{24,}", "<…>", "".join(c if c.isprintable() else " " for c in said))[:200]
                 return out

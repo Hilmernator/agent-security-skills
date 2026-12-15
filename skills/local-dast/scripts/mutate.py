@@ -14,6 +14,12 @@ itself, `[::]`, a file, cloud metadata), and the answer must refuse it. Sign-ins
 not sign the run's identities out. Deletes, races, witnesses and env-filled fields are left as they are.
 
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N}; exit 2 when the out folder holds no case that worked.
+
+    mutate.py --triage <out folder>
+
+After the plans have run: the failed variants and re-reads, strongest first (acted, interpreter, status), with the markers
+this script sent that came back. Counted apart, as weak: a parameter that fails every kind on its status alone, and one
+answer to one kind on five or more requests (the app's input filter, not the handler).
 """
 
 import json
@@ -190,7 +196,64 @@ def accepted(base, cases):
         return False
 
 
+ACTED = [PRODUCT, "root:x:0:0", ") gid=", "[boot loader]"]
+
+
+def triage(out):
+    """The failed variants and page re-reads under out, strongest first: `acted` when the answer holds what only an interpreter or
+    a file read makes (the computed number, the file, the command's output, the markup unescaped), `interpreter` when it
+    holds an interpreter's or a stack trace's words, `status` when only the status was off. A parameter whose every kind
+    failed on the status alone is marked `breaks on any change`: the app rejects odd input loudly, which is weak evidence.
+    Only the markers this script sent are named; nothing of the answers is shown."""
+    rows = []
+    for report in sorted(Path(out).glob("*/report.json")):
+        har = report.parent / "private" / "traffic.har"
+        bodies = {}
+        for entry in json.loads(har.read_text())["log"]["entries"] if har.is_file() else []:
+            content = entry["response"].get("content", {})
+            text = content.get("text", "")
+            if content.get("encoding") == "base64":
+                text = __import__("base64").b64decode(text).decode("utf-8", "replace")
+            bodies[entry.get("comment")] = text
+        plan = report.parent / "private" / "plan.json"
+        cases = {case["id"]: case for case in json.loads(plan.read_text())["cases"]} if plan.is_file() else {}
+        for row in json.loads(report.read_text())["cases"]:
+            name = row["id"]
+            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-\d+-[a-z]+\Z|seen-", name):
+                continue
+            body = bodies.get(name, "")
+            marks = [mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
+            words = [word for word in SIGNS if word in body and word not in ACTED]
+            case = cases.get(name, {})
+            rows.append({"case": name, "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": row.get("status"),
+                         "signal": "acted" if marks else "interpreter" if words else "status", "markers": marks + words,
+                         **({"variant_of": case["after"][0]} if case.get("after") else {})})
+    by_parameter = {}
+    for row in rows:
+        if row["case"].startswith("m"):
+            by_parameter.setdefault(row["case"].rsplit("-", 1)[0], []).append(row)
+    for group in by_parameter.values():
+        if len(group) >= len(KINDS) - 1 and all(row["signal"] == "status" for row in group):
+            for row in group:
+                row["signal"] = "breaks on any change"
+    # One answer to one kind on many different requests is the app's input filter speaking, not the parameter's handler.
+    spread = {}
+    for row in rows:
+        if row["case"].startswith("m") and row["signal"] != "acted":
+            spread.setdefault((row["case"].rsplit("-", 1)[1], row["status"], tuple(row["markers"])), set()).add(row.get("variant_of"))
+    for row in rows:
+        if row["case"].startswith("m") and row["signal"] != "acted" and len(spread[(row["case"].rsplit("-", 1)[1], row["status"], tuple(row["markers"]))]) >= 5:
+            row["signal"] = "app-wide answer"
+    rank = {"acted": 0, "interpreter": 1, "status": 2, "app-wide answer": 3, "breaks on any change": 4}
+    return sorted(rows, key=lambda row: (rank[row["signal"]], row["case"]))
+
+
 def main(argv):
+    if len(argv) == 3 and argv[1] == "--triage":
+        found = triage(argv[2])
+        counts = {signal: sum(row["signal"] == signal for row in found) for signal in ("acted", "interpreter", "status", "app-wide answer", "breaks on any change")}
+        print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "interpreter", "status")][:40]}, indent=1))
+        return 0
     if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--max"):
         print(__doc__, file=sys.stderr)
         return 2

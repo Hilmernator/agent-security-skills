@@ -1408,6 +1408,18 @@ class DastTests(unittest.TestCase):
         with patch.object(dast, "INTERVAL", 0):
             directory, _ = dast.run({"target": target, "cases": [{"id": "register", "path": "/api/doc", "expect_status": [201]}]}, out=where)
         self.assertEqual(peek.peek(directory, "register")["says"], "Username already taken: <…>")
+        # Many apps refuse with a 200 page: its title and the messages it marks as one say which it was, and nothing else of the page does.
+        answers["/page"] = ("text/html", '<html><head><title>Security Error</title></head><body><div class="nav">secret menu</div>'
+                            '<div id="content-messages" class="errorMessage"><p>You do not have permission <b>to update</b> this record.</p></div>'
+                            '<span role="alert">Please log in again</span><p>secret text</p><input class="invalid" name="q"></body></html>')
+        answers["/api/doc"] = ("application/json", json.dumps({"_ERROR_MESSAGE_": "Not authorized", "data": "secret"}))
+        _, target = self.server(Page)
+        with patch.object(dast, "INTERVAL", 0):
+            directory, _ = dast.run({"target": target, "cases": [{"id": "page", "path": "/page", "expect_status": [200]}, {"id": "doc", "path": "/api/doc", "expect_status": [200]}]}, out=where)
+        page = peek.peek(directory, "page")
+        self.assertEqual((page["title"], page["notices"]), ("Security Error", ["You do not have permission to update this record.", "Please log in again"]))
+        self.assertNotIn("secret", json.dumps(page))
+        self.assertEqual(peek.peek(directory, "doc")["says"], "Not authorized")
 
     def test_tampered_archive_stops_before_target_requests(self):
         with patch.object(dast, "digest", return_value="bad"), patch.object(dast, "capture") as capture:
