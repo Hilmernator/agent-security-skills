@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: `mutate.py` looks for the exact links its scheme kind sent (`href="javascript:alert(128323)"`, `href="data:text/html,dast"`) when pages are read again, not for any `javascript:` link: apps that use `javascript:` links of their own failed every re-read.
 - local-dast: `dast.py` keeps the twin of a long case id within 64 characters (its start and a short digest, then `-as-<identity>`), where the plan was refused before, and makes the `--out` folder when it does not exist yet instead of failing with a general error.
 - local-dast: `mutate.py` mends a request that expected success and got a 400 or 422 naming what it lacks: it is sent again with the named field, valued as the runs sent that field elsewhere, else as an id of that name an answer held. A mended request that works is varied on the next pass, so a chain stopped by one missing field goes on without a hand-written case.
 - local-dast: `mutate.py` reads pages again judged on what they show alone (a page that now redirects or refuses, because a variant ended the session, is no longer a failed re-read), and no longer varies a write that signs out, changes a password or second factor, deletes or leaves, which signed the run's identities out for every later case.

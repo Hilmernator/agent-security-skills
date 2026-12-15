@@ -55,6 +55,8 @@ PRODUCT = "128323"  # 9871 * 13: a page that shows it was asked to compute it
 SIGNS = ["SQL syntax", "SQLSTATE", "syntax error at or near", "unterminated quoted string", "Unclosed quotation mark", "ORA-0",
          "sqlite3.", "psycopg", "Traceback (most recent call last)", "java.lang.", "freemarker", "groovy.lang", "javax.el",
          "<b>Warning</b>:", "<b>Fatal error</b>", ") gid=", "root:x:0:0", "[boot loader]"]
+# The links the scheme kind sends, as a page that kept them writes them: exactly these, since many apps use javascript: links of their own.
+LINKS = [f'href="javascript:alert({PRODUCT})"', 'href="data:text/html,dast"']
 KINDS = {  # name: (value from the original and the variant's id, the words its answer must not hold)
     "quote": (lambda value, tag: f"{value}'\"", lambda tag: SIGNS),
     "expr": (lambda value, tag: "{{9871*13}}${9871*13}#{9871*13}<%=9871*13%>%{9871*13}", lambda tag: [PRODUCT, *SIGNS]),
@@ -63,7 +65,7 @@ KINDS = {  # name: (value from the original and the variant's id, the words its 
     "markup": (lambda value, tag: f"{value}<dast-{tag}>", lambda tag: [f"<dast-{tag}>", *SIGNS[:-3]]),
     # a link a sanitizer should drop: rendered from Markdown or kept in HTML, it runs or loads what the writer chose
     "scheme": (lambda value, tag: f"[dast](javascript:alert({PRODUCT})) <a href=\"data:text/html,dast\">dast</a>",
-               lambda tag: ['href="javascript:', 'href="data:', *SIGNS[:-3]]),
+               lambda tag: [*LINKS, *SIGNS[:-3]]),
     # A pair that differs in one digit: a query that takes the value as code answers the true one as it answered the original
     # and the false one otherwise, where a value taken as data gets the same answer to both. Compared in --triage.
     "sqltrue": (lambda value, tag: boolean(value, 1), lambda tag: SIGNS),
@@ -80,7 +82,7 @@ def boolean(value, right):
     return f"{value}' AND '1'='{right}"  # kinds for text a page shows later, not for ids in a path or a query
 # What a variant leaves behind where it is shown later (a stored name, a preview, another user's page): the pages that worked
 # are read again after the variants, and none may hold the markup unescaped, the computed number, the file or the command's output.
-TRACES = ["<dast-m", PRODUCT, "root:x:0:0", ") gid=", 'href="javascript:', 'href="data:']
+TRACES = ["<dast-m", PRODUCT, "root:x:0:0", ") gid=", *LINKS]
 VIEWS = 25
 # A refusal (401, 403) is asked again the ways a router and the check in front of it can disagree about the path, and with the
 # selectors the app reads elsewhere to pick a mode or an action; a success is a bypass.
@@ -635,7 +637,8 @@ def triage(out):
             if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|d\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z", name):
                 continue
             body = bodies.get(name, "")
-            marks = [mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
+            marks = ([mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
+                     + (["link"] if any(link in body for link in LINKS) else []))
             words = [word for word in SIGNS if word in body and word not in ACTED]
             case = cases.get(name, {})
             rows.append({"case": name, "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": row.get("status"),
