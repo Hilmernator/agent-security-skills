@@ -5,6 +5,7 @@ import argparse
 import base64
 from collections import Counter
 from datetime import datetime, timezone
+import difflib
 import hashlib
 import http.client
 from http.cookies import CookieError, SimpleCookie
@@ -22,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 import zipfile
 
 VERSION = "2.17.0"
@@ -42,7 +43,7 @@ MAX_CASES, MAX_BODY, MAX_SENT = 50, 1024 * 1024, 64 * 1024
 LOCAL_CASES = 100  # a disposable instance on loopback takes twice the requests, and twice the time, of a deployed one
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 OPTIONAL = {"headers", "headers_env", "expect_json", "requires", "after", "method", "json", "json_env", "form", "form_env", "multipart", "session", "expect_text", "forbid_text",
-            "expect_headers", "forbid_headers", "session_token", "same_as", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most", "about", "scan"}
+            "expect_headers", "forbid_headers", "session_token", "same_as", "like", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most", "about", "scan"}
 # What a refusal looks like when a case does not say: the statuses a replay under another identity (denied_to) must get.
 DENIED = [401, 403, 404]
 MAX_TIMEOUT, MAX_PARALLEL = 30, 10
@@ -119,6 +120,27 @@ def env_value(variable, absent=None):
     if not value or len(value) > 8192 or any(ord(c) < 32 or ord(c) > 126 for c in value):
         raise ValueError(f"{variable} is absent or invalid; its value is not displayed")
     return value
+
+
+def words_of(text, case):
+    """The words of an answer, without what differs between any two answers of the same page."""
+    text = re.sub(r"<script\b.*?</script>|<style\b.*?</style>", " ", text, flags=re.S | re.I)
+    text = re.sub(r"=\s*\"[^\"]*\"|=\s*'[^']*'", "=", text)
+    sent = [str(value) for body in (case.get("form"), case.get("json")) if isinstance(body, dict) for value in body.values()]
+    sent += [value for _, value in parse_qsl(case.get("path", "").partition("?")[2])]
+    for value in sorted({value for value in sent if len(value) >= 3}, key=len, reverse=True):
+        text = text.replace(value, " ")
+    text = re.sub(r"[A-Za-z0-9_+/=-]{16,}", " ", text)
+    return re.findall(r"[A-Za-z]+|[^\sA-Za-z0-9]", text)
+
+
+def differing(one, other):
+    """Up to six words, each a short plain word, that one answer has and the other has not, in order."""
+    found = []
+    for tag, start, end, start_other, end_other in difflib.SequenceMatcher(a=one, b=other, autojunk=False).get_opcodes():
+        if tag != "equal":
+            found += [word for word in one[start:end] + other[start_other:end_other] if word.isalpha() and len(word) <= 20]
+    return list(dict.fromkeys(found))[:6]
 
 
 def sent_body(case, absent=None):
@@ -342,7 +364,7 @@ def only(plan, wanted):
         if name not in keep:
             keep.add(name)
             case = cases[name]
-            queue += [*case.get("requires", []), *case.get("after", []), *([case["same_as"]] if "same_as" in case else []),
+            queue += [*case.get("requires", []), *case.get("after", []), *(case[field] for field in ("same_as", "like") if field in case),
                       *(source[ref] for ref in references(case) | embedded(case) if ref in source), *([sign_in[case["session"]]] if "session" in case else [])]
     return {**plan, "cases": [case for case in plan["cases"] if case["id"] in keep]}
 
@@ -493,8 +515,9 @@ def check_plan(plan, writes, remote, policy, absent, seen):
         after = case.get("after", [])
         if not isinstance(after, list) or any(not isinstance(n, str) or n not in names for n in after):
             raise ValueError("after must list preceding cases")
-        if "same_as" in case and (not isinstance(case["same_as"], str) or case["same_as"] not in names):
-            raise ValueError("same_as must name one preceding case")
+        for field in ("same_as", "like"):
+            if field in case and (not isinstance(case[field], str) or case[field] not in names):
+                raise ValueError(f"{field} must name one preceding case")
         headers = case.get("headers_env", {})
         if not isinstance(headers, dict) or len(headers) > 10:
             raise ValueError("headers_env must map at most ten header names to environment variable names")
@@ -529,7 +552,7 @@ def check_plan(plan, writes, remote, policy, absent, seen):
             # A race: the same request several times at once. Only the count of accepted answers is judged; a re-read judges the effect.
             many, most = case.get("parallel"), case.get("at_most", 1)
             if type(many) is not int or not 2 <= many <= MAX_PARALLEL or type(most) is not int or not 0 <= most < many or (
-                    {"take", "session_token", "same_as", "policy", "expect_headers", "forbid_headers"} | BODY_CHECKS) & case.keys():
+                    {"take", "session_token", "same_as", "like", "policy", "expect_headers", "forbid_headers"} | BODY_CHECKS) & case.keys():
                 raise ValueError("parallel is 2 to 10 with at_most below it, on a case that checks nothing but the status")
         if changes_state(case) and not writes:
             raise ValueError("State-changing cases run only with --allow-writes")
@@ -690,6 +713,7 @@ def capture(plan, writes=False, remote=None, policy=None, tag=None):
     plan = expanded(plan)
     origin = validate_plan(plan, writes, remote, policy)
     observations, entries, seen_by_witness, passed, ran, sessions, bearers, answers, mcp = [], [], [], set(), set(), {}, {}, {}, {}
+    liked, gist = {case["like"] for case in plan["cases"] if "like" in case}, {}
     values = {"run": tag or secrets.token_hex(3)}
     takes = {name for case in plan["cases"] for name in case.get("take", {})}
     # A case that asks for more than the usual time per request brings that time with it.
@@ -747,6 +771,15 @@ def capture(plan, writes=False, remote=None, policy=None, tag=None):
                 # Equal status and equal body. A case that got no answer is not "the same" as anything.
                 checks["same"] = answers.get(case["same_as"]) == answers[case["id"]]
             text = body.decode("utf-8", "replace")
+            if case["id"] in liked:
+                gist[case["id"]] = status, words_of(text, case)
+            if "like" in case:
+                # Equal status and equal words, once what differs between any two answers is set aside: tokens, numbers,
+                # attribute values, scripts, and the values each request sent. The words that differ are named.
+                other, mine = gist.get(case["like"]), (status, words_of(text, case))
+                checks["like"] = other == mine
+                if other and other != mine:
+                    row["differs"] = differing(other[1], mine[1]) + ([f"status {other[0]} and {status}"] if other[0] != status else [])
             try:
                 parsed = answer_json(headers, body)
             except (ValueError, RecursionError):

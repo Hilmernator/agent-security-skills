@@ -1159,6 +1159,38 @@ class DastTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dast.validate_plan({**plan, "target": "https://" + REMOTE_HOST}, remote="https://" + REMOTE_HOST)
 
+    def test_like_compares_two_answers_without_their_tokens_and_names_the_words_that_differ(self):
+        class SignIn(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                sent = parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+                user = sent.get("user", [""])[0]
+                # a fresh token on every page, the name echoed back, and one letter that tells a known account apart
+                word = "failed" if user in ("alice", "bob") else "Failed"
+                page = (f'<form><input type="hidden" name="csrf" value="{os.urandom(16).hex()}"></form>'
+                        f"<p>Sign-in {word} for {escape(user)} at {time.time_ns()}</p>").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SignIn)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        plan = {"target": f"http://127.0.0.1:{server.server_port}", "cases": [
+            {"id": "known", "method": "POST", "path": "/login", "form": {"user": "alice", "password": "wrong"}, "expect_status": [200]},
+            {"id": "known-too", "method": "POST", "path": "/login", "form": {"user": "bob", "password": "wrong"}, "expect_status": [200], "like": "known"},
+            {"id": "unknown", "method": "POST", "path": "/login", "form": {"user": "nobody-here", "password": "wrong"}, "expect_status": [200], "like": "known"}]}
+        with patch.object(dast, "INTERVAL", 0):
+            _, report = dast.run(plan, writes=True, out=where)
+        rows = {row["id"]: row for row in report["cases"]}
+        self.assertEqual(rows["known-too"]["state"], "pass")  # another token, another name, another time: alike
+        self.assertEqual((rows["unknown"]["state"], rows["unknown"]["differs"]), ("assertion-failed", ["failed", "Failed"]))
+
     def test_a_long_id_replayed_as_another_identity_stays_a_valid_id(self):
         label = "bob-reads-the-organisation-tree-of-human-resources-anonymous-x"
         plan = dast.expanded({"target": "http://127.0.0.1:9000", "cases": [
