@@ -566,9 +566,15 @@ def mends(plan, case, names, number, values, found=None):
 # A statement a guard refused (a 400 or 422 that names a keyword, a 403) is sent again in the forms its language allows
 # around it: a guard that matches the text it was shown lets one of them through, and a success there is a bypass.
 SQLISH = re.compile(r"\s*(select|with|insert|update|delete|create|drop|do|load|call|exec|pragma|copy|attach)\b", re.I)
-COMPOSED = {
+WRAPS = {
     "cte": lambda q: f"WITH dast AS ({q}) SELECT * FROM dast",
     "sub": lambda q: f"SELECT * FROM ({q}) AS dast",
+    "union": lambda q: f"SELECT * FROM (SELECT 1) AS dast_a UNION ALL SELECT * FROM ({q}) AS dast_b",
+}
+# one wrapper, and each wrapper inside another: a parser that checks the top node or one level lets the second through
+COMPOSED = {
+    **WRAPS,
+    **{f"{outer}{inner}": (lambda q, outer=outer, inner=inner: WRAPS[outer](WRAPS[inner](q))) for outer in WRAPS for inner in WRAPS if outer != inner},
     "comment": lambda q: re.sub(r"\s+", "/**/", q.strip()),
     # the keywords only: a path or a name in quotes keeps its letters
     "case": lambda q: re.sub(r"\b[A-Z_]{2,}\b", lambda word: "".join(c.lower() if i % 2 else c for i, c in enumerate(word.group(0))), q),
@@ -638,6 +644,16 @@ def refused_in_body(text):
         return any(REFUSING.search(said) for said in [page.title, *page.notices])
 
 
+def ignored(name, case, answers):
+    """True when a swap was answered as the request it came from, so the app took no notice of the id; None when that
+    answer is not at hand."""
+    source = answers.get((case.get("after") or [None])[0])
+    if not source or name not in answers:
+        return None
+    bare = lambda answer: (answer[0], re.sub(r"[A-Za-z0-9_-]{20,}|[0-9]+", "", answer[1]))  # without counts, times and tokens
+    return bare(answers[name]) == bare(source)
+
+
 def differ(one, other):
     """Two answers differ: another status, or bodies whose length apart from digits (an echoed value, a time, a count) is
     further apart than a token or a time could make it."""
@@ -689,7 +705,8 @@ def triage(out):
             case = cases.get(name, {})
             rows.append({"case": name, "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": row.get("status"),
                          "signal": ("acted" if 200 <= (row.get("status") or 0) < 300 else "status") if name[0] in "dc"
-                         else ("crossed" if 200 <= (row.get("status") or 0) < 300 and not refused_in_body(body) else "status") if name.startswith("x")
+                         else ("crossed" if 200 <= (row.get("status") or 0) < 300 and not refused_in_body(body) and not ignored(name, case, answers)
+                               else "status") if name.startswith("x")
                          else "acted" if marks or "-h-" in name else "interpreter" if words else "status", "markers": marks + words,
                          **({"variant_of": case["after"][0]} if case.get("after") else {})})
     by_parameter = {}

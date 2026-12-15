@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: `mutate.py` composes a refused statement to depth two (a CTE, a subquery or a `UNION` inside another), and `--triage` calls a swap `crossed` only when its answer differs from the request it came from, digits and long tokens aside: an app that ignores the id it was sent answers both alike.
 - local-dast: `mutate.py` sends a statement the app refused (a 400, 403 or 422 for a value that begins like SQL) again inside a common table expression and a subquery, with comments for spaces, with its keywords in mixed case, and after a first harmless statement; a success is a guard that matched only the text it was shown. A refused page is also asked under a page a visitor got (`/public/<page>`, `/public/..;/<page>`). Under `--max` the refusals asked again take at most a quarter, and the small families (composed statements, follow-through, swaps, mends, foreign headers) go first.
 - local-dast: `mutate.py` looks for the exact links its scheme kind sent (`href="javascript:alert(128323)"`, `href="data:text/html,dast"`) when pages are read again, not for any `javascript:` link: apps that use `javascript:` links of their own failed every re-read.
 - local-dast: `dast.py` keeps the twin of a long case id within 64 characters (its start and a short digest, then `-as-<identity>`), where the plan was refused before, and makes the `--out` folder when it does not exist yet instead of failing with a general error.

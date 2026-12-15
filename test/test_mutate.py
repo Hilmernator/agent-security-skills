@@ -143,7 +143,7 @@ class Docs(Shop):
         if len(parts) == 3 and parts[1] in ("docs", "safe") and parts[2] in self.owners:
             if parts[1] == "safe" and self.owners[parts[2]] != user:
                 return self.answer(404, "no such document")
-            return self.answer(200, json.dumps({"title": "a document"}))
+            return self.answer(200, json.dumps({"title": f"the notes {self.owners[parts[2]]} keeps about the quarterly budget and its many lines"}))
         return self.answer(404, "no such page")
 
     def do_POST(self):
