@@ -25,7 +25,9 @@ is fired: its answer must not hold the file or the metadata, and should answer a
 shown (a path segment after a resource's name, a query or JSON field named like an id, an id field of a JSON answer, a link
 in a page) is kept by kind, and each request that worked is sent again with ids of its kind that only another identity saw
 (`x…` cases); a success there reaches another identity's object, and --triage marks it `crossed`. An identity is the
-credential a case carries, else its session's sign-in. Past --max (900), the bypasses,
+credential a case carries, else its session's sign-in. A request that expected success and got a 400 or 422 naming what it
+lacks (`missing parameter action`, `name is required`) is sent again with that field (`r…` cases), valued as the runs sent it
+elsewhere, else as an id of that name an answer held: once it works, the next pass varies it like any other. Past --max (900), the bypasses,
 headers and triggers go first, then every request's first parameter before any request's second.
 
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N}; exit 2 when the out folder holds no case that worked.
@@ -480,6 +482,79 @@ def swaps(plan, case, number, found, seen):
                 yield varied
 
 
+# A refusal that names what it lacks: the request is sent again with it, so that a chain stopped by one missing field goes on.
+NAMES_MISSING = [re.compile(r"(?:missing|required|requires|must (?:provide|specify|set|include)|no)\s+(?:the\s+)?(?:parameter|field|argument|value|property|key)?\s*[:=]?\s*['\"`]?([A-Za-z_][A-Za-z0-9_-]{0,39}(?:\.[A-Za-z_][A-Za-z0-9_-]{0,39})*)['\"`]?", re.I),
+                 re.compile(r"['\"`]?([A-Za-z_][A-Za-z0-9_-]{0,39}(?:\.[A-Za-z_][A-Za-z0-9_-]{0,39})*)['\"`]?\s+(?:is|are)\s+(?:required|missing|mandatory|not set|empty)", re.I)]
+NOT_NAMES = {"the", "a", "an", "is", "are", "this", "field", "parameter", "value", "required", "missing", "body", "request", "data", "input", "json", "content", "permission", "access", "csrf", "token", "authorization", "authentication", "session", "user", "login"}
+
+
+def refused_for(out):
+    """(plan, case, names) for each case that expected success and got a 400 or 422 whose answer names what it lacks, each
+    request once."""
+    done = set()
+    for report in sorted(Path(out).glob("*/report.json"), key=lambda path: path.stat().st_mtime, reverse=True):
+        source, har = report.parent / "private" / "plan.json", report.parent / "private" / "traffic.har"
+        if not source.is_file() or not har.is_file():
+            continue
+        plan = json.loads(source.read_text())
+        cases, texts = {case["id"]: case for case in plan["cases"]}, {}
+        for entry in json.loads(har.read_text())["log"]["entries"]:
+            content = entry["response"].get("content", {})
+            text = content.get("text", "")
+            texts[entry.get("comment")] = base64.b64decode(text).decode("utf-8", "replace") if content.get("encoding") == "base64" else text
+        for row in json.loads(report.read_text())["cases"]:
+            case = cases.get(row["id"])
+            if (not case or row.get("status") not in (400, 422) or "multipart" in case or (case.get("method", "GET"), case["path"]) in done
+                    or not any(200 <= code < 400 for code in case.get("expect_status", []))):
+                continue
+            try:
+                said = peek.reason(json.loads(texts.get(row["id"], ""))) or ""
+            except ValueError:
+                page = peek.Page()
+                page.feed(texts.get(row["id"], "")[:200_000])
+                said = " ".join([page.title, *page.notices]) or texts.get(row["id"], "")[:300]
+            names = [name for pattern in NAMES_MISSING for name in pattern.findall(str(said)) if name.lower() not in NOT_NAMES]
+            if names:
+                done.add((case.get("method", "GET"), case["path"]))
+                yield plan, case, list(dict.fromkeys(names))[:3]
+
+
+def sent_values(out):
+    """{name: [values]} that the runs' requests sent under each query, form and JSON field name."""
+    values = {}
+    for source in Path(out).glob("*/private/plan.json"):
+        for case in json.loads(source.read_text())["cases"]:
+            pairs = parse_qsl(case.get("path", "").partition("?")[2])
+            pairs += [(key, value) for body in (case.get("form"), case.get("json")) if isinstance(body, dict) for key, value in body.items()
+                      if isinstance(value, (str, int)) and not isinstance(value, bool)]
+            for key, value in pairs:
+                if "{" not in str(value) and value not in values.setdefault(key, []) and len(values[key]) < 4:
+                    values[key].append(value)
+    return values
+
+
+def mends(plan, case, names, number, values, found=None):
+    """The refused case again with each field it lacks, valued as the runs sent it elsewhere, else as an id of that name some
+    answer held, else `1`: in the query of a GET, in the body of a write."""
+    base = {key: item for key, item in case.items() if key in KEPT}
+    for count, name in enumerate(names):
+        field = name.split(".")[-1]
+        shown = [value for kinds in (found or {}).values() for value in kinds.get(field.lower(), [])]
+        for letter, value in zip("ab", values.get(field, []) or shown or [1, "dast"]):
+            mended = json.loads(json.dumps(base))
+            if case.get("method", "GET") == "GET" or not ({"form", "json"} & case.keys()):
+                path, mark, query = mended["path"].partition("?")
+                mended["path"] = path + "?" + (query + "&" if query else "") + f"{quote(field, safe='')}={quote(str(value), safe='{}')}"
+            elif "form" in case:
+                mended["form"][field] = value
+            elif isinstance(case["json"], dict):
+                mended["json"][field] = value
+            else:
+                continue
+            mended.update({"id": f"r{number}-{count}{letter}", "expect_status": case["expect_status"], "after": [case["id"]]})
+            yield mended
+
+
 def cut(plan, chosen):
     """plan cut to what the chosen cases need, without the replays the runner writes out itself."""
     bare = [{key: item for key, item in case.items() if key not in ("denied_to", "denied_status")} for case in plan["cases"]]
@@ -603,6 +678,9 @@ def main(argv):
     plans, made, asked, left = [], 0, 0, 0
     groups = {}  # the variants of the cases of one plan share its sign-ins and its pages, so they are packed into as few plans as fit
     found, seen = harvest(argv[1])
+    values, number = sent_values(argv[1]), 0
+    for number, (plan, case, names) in enumerate(refused_for(argv[1]), start=100000):
+        groups.setdefault(id(plan), (plan, [], []))[2].append((case, list(mends(plan, case, names, number, values, found))))
     for number, (plan, case, status, pages) in enumerate(worked(argv[1])):
         made_here = list(denials(plan, case, number)) if status in (401, 403) else list(variants(plan, case, status, number))
         if 200 <= status < 300:
@@ -619,7 +697,7 @@ def main(argv):
             for turn, variant in enumerate(more):
                 name = variant["id"]
                 number, count = re.match(r"[a-z](\d+)-(\d+)?", name).groups()
-                rank = (0 if name[0] in "fx" or "-h-" in name or re.search(r"-(slash|encoded|sel-.*)\Z", name) else 2 if name[0] == "d"
+                rank = (0 if name[0] in "fxr" or "-h-" in name or re.search(r"-(slash|encoded|sel-.*)\Z", name) else 2 if name[0] == "d"
                         else first.get(name.rsplit("-", 1)[1], 2))
                 order.append((rank, int(count or 0), int(number), turn, name))
     chosen_ids = {item[-1] for item in sorted(order)[:most]}

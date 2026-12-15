@@ -83,6 +83,10 @@ class Gate(Shop):
             except (ValueError, AttributeError):
                 return self.answer(400, "bad filter")
             return self.answer(500, "SQL syntax error near " + html.escape(name)) if "'" in name else self.answer(200, "found")
+        if url.path == "/perms" and signed_in:
+            if "action" not in parse_qs(url.query):
+                return self.answer(400, json.dumps({"message": "missing parameter action"}))
+            return self.answer(200, json.dumps([{"action": parse_qs(url.query)["action"][0]}]))
         if url.path == "/item" and signed_in:
             found = re.fullmatch(r"(\d+)(?: AND 1=(\d))?", parse_qs(url.query).get("id", [""])[0])
             if not found:
@@ -233,7 +237,9 @@ class MutateTests(unittest.TestCase):
             {"id": "item", "path": "/item?id=7", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
             {"id": "hook", "method": "POST", "path": "/hooks2", "session": "bob", "requires": ["sign-in"], "json": {"url": "https://example.test/in"},
              "take": {"hook_id": ["id"]}, "expect_status": [201]},
-            {"id": "hook-test", "method": "POST", "path": "/hooks2/{hook_id}/test", "session": "bob", "requires": ["hook"], "expect_status": [502]}]}
+            {"id": "hook-test", "method": "POST", "path": "/hooks2/{hook_id}/test", "session": "bob", "requires": ["hook"], "expect_status": [502]},
+            {"id": "perms", "path": "/perms", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "admin-view", "path": "/admin?action=dashboards:read", "session": "bob", "requires": ["sign-in"], "expect_status": [403]}]}
         with patch.object(dast, "INTERVAL", 0):
             dast.run(plan, writes=True, out=self.out / "runs")
         with patch("sys.stdout") as printed:
@@ -255,6 +261,10 @@ class MutateTests(unittest.TestCase):
         # The hook took a file address, and its test read the file back; the loopback address was delivered where the original was not.
         self.assertIn("acted", {row["signal"] for name, row in rows.items() if name.endswith("-file-fire0")}, rows.keys())
         self.assertIn("status", {row["signal"] for name, row in rows.items() if name.endswith("-loopback-fire0")}, rows.keys())
+        # The search that wanted an action was sent again with the one the run sent elsewhere, and now works: the next
+        # pass of mutate.py varies it like any request that worked.
+        mended = [row for run in (self.out / "mutated").glob("*/report.json") for row in json.loads(run.read_text())["cases"] if row["id"].startswith("r")]
+        self.assertIn(("pass", 200), {(row["state"], row.get("status")) for row in mended}, mended)
 
     def test_an_id_another_identity_was_shown_is_sent_where_the_first_sends_its_own(self):
         self.doCleanups()
