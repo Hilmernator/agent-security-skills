@@ -22,7 +22,14 @@ def main():
     with sync_playwright() as play:
         browser = play.chromium.launch()
         # The instance is this machine's own (probe.py allows nothing else); its development certificate is not a finding.
-        context = browser.new_context(extra_http_headers=job["headers"], ignore_https_errors=job["origin"].startswith("https://"))
+        # A session cookie goes into the browser's own jar, not into a fixed header, which the browser does not send as
+        # the app expects once a page has set cookies of its own.
+        headers = {key: value for key, value in job["headers"].items() if key.lower() != "cookie"}
+        cookie = next((value for key, value in job["headers"].items() if key.lower() == "cookie"), "")
+        context = browser.new_context(extra_http_headers=headers, ignore_https_errors=job["origin"].startswith("https://"))
+        jar = [pair.strip().split("=", 1) for pair in cookie.split(";")]
+        if any(len(pair) == 2 and pair[0] for pair in jar):
+            context.add_cookies([{"name": name, "value": value, "url": origin} for name, value in (p for p in jar if len(p) == 2 and p[0])])
 
         def guard(route):
             url = route.request.url

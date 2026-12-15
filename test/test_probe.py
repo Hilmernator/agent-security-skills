@@ -103,6 +103,13 @@ class Vulnerable(BaseHTTPRequestHandler):
                                extra=[("Set-Cookie", "pre=1; Path=/")])
         if url.path == "/account-search":  # the same query built from text, only for a signed-in session
             return self.answer(302, "", extra=[("Location", "/login")])
+        if url.path == "/rotating":  # a signed-in page that renews one of its cookies, a form token
+            if "sid=first" not in self.headers.get("Cookie", ""):
+                return self.answer(302, "", extra=[("Location", "/login")])
+            return self.answer(200, '<a href="/inside">inside</a>', extra=[("Set-Cookie", "csrf=t1; Path=/; HttpOnly")])
+        if url.path == "/inside":  # the session is still needed, beside the new cookie
+            good = {"sid=first", "csrf=t1"} <= {part.strip() for part in self.headers.get("Cookie", "").split(";")}
+            return self.answer(200, "inside") if good else self.answer(302, "", extra=[("Location", "/login")])
         if url.path == "/echo":
             return self.answer(200, f"<html><body><p>You searched for {q}</p></body></html>")
         if url.path == "/page":
@@ -290,6 +297,13 @@ class AttackProbeTest(unittest.TestCase):
         self.assertIn({"outside": "outside.example"}, summary["found"])
         self.assertIn({"name": "sid", "httpOnly": False, "secure": False, "sameSite": "Lax"}, summary["cookies"])
         self.assertEqual(summary["token_storage"], [{"store": "local", "key": "auth"}])
+
+    @unittest.skipUnless(shutil.which("uv"), "uv not installed")
+    def test_the_browser_keeps_its_session_when_a_page_sets_another_cookie(self):
+        code, summary = probe("browser", self.origin, "--path", "/rotating", "--crawl", "--as", "user", "Cookie", "DAST_PROBE_COOKIE",
+                              "--out", self.out, "--seconds", "120", env={"DAST_PROBE_COOKIE": "csrf=t0; sid=first"})
+        self.assertEqual(code, 0, summary)
+        self.assertEqual([(row["path"], row["status"]) for row in summary["pages"]], [("/rotating", 200), ("/inside", 200)])
 
     def test_a_verifier_that_trusts_the_alg_and_a_common_key_is_named(self):
         code, summary = probe("jwt", self.origin, "--path", "/me", "--as", "user", "Authorization", "DAST_PROBE_JWT", "--out", self.out,
