@@ -407,7 +407,10 @@ def expanded(plan):
             control = {key: value for key, value in case.items() if key not in ("denied_to", "denied_status")}
             cases.append(control)
             for name in who:
-                twin = {"id": f"{label}-as-{name}", "path": case.get("path"), "requires": [label], "expect_status": statuses,
+                suffix = f"-as-{name}"
+                # a long id keeps its start and a short digest of the rest, so the twin stays within the 64 characters an id may have
+                short = label if len(label) + len(suffix) <= 64 else label[:55 - len(suffix)] + "-" + hashlib.sha256(label.encode()).hexdigest()[:8]
+                twin = {"id": short + suffix, "path": case.get("path"), "requires": [label], "expect_status": statuses,
                         **{field: case[field] for field in ("method", "headers", "json", "form", "timeout") if field in case}, **({"session": name} if name != "anonymous" else {}),
                         **{forbid: case[expect] for expect, forbid in (("expect_text", "forbid_text"), ("expect_canary", "forbid_canary")) if expect in case}}
                 cases.append(twin)
@@ -1124,7 +1127,7 @@ def main():
                         help="Also attack the cases marked scan with ZAP's injection rules; loopback only, with --allow-writes, on a disposable instance")
     parser.add_argument("--policy", type=Path, metavar="PROFILE",
                         help="security/profile.md of the source repository; its Access policy table judges the cases tagged with policy")
-    parser.add_argument("--out", type=Path, metavar="FOLDER", help="An existing private folder to make the run directory in, instead of the system's temporary folder")
+    parser.add_argument("--out", type=Path, metavar="FOLDER", help="A private folder to make the run directory in (made if missing), instead of the system's temporary folder")
     parser.add_argument("--routes", type=Path, metavar="ROUTES_JSON",
                         help="The Routes list; with --out, the output then counts the routes that no run in that folder has asked yet")
     parser.add_argument("--only", action="append", metavar="CASE",
@@ -1160,6 +1163,8 @@ def main():
         parser.error("The plan holds state-changing cases; they run only with --allow-writes")
     if args.active and (args.remote or not args.allow_writes or not args.zap_archive):
         parser.error("--active needs a loopback target, --allow-writes and --zap-archive")
+    if args.out:  # a folder named and not yet made is made, private
+        args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory, report = run(plan, args.zap_archive, args.java, args.allow_writes, args.remote, policy, args.out, args.active)
     # After every run, how much of the route list is still unasked: the number stands in front of whoever writes the next plan.
     left = "not given: pass --routes <routes.json> with --out, and each run says which routes still have no case"

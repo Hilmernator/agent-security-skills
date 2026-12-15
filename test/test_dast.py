@@ -1159,6 +1159,14 @@ class DastTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dast.validate_plan({**plan, "target": "https://" + REMOTE_HOST}, remote="https://" + REMOTE_HOST)
 
+    def test_a_long_id_replayed_as_another_identity_stays_a_valid_id(self):
+        label = "bob-reads-the-organisation-tree-of-human-resources-anonymous-x"
+        plan = dast.expanded({"target": "http://127.0.0.1:9000", "cases": [
+            {"id": label, "path": "/hr/tree", "headers_env": {"Authorization": "DAST_BOB"}, "expect_status": [200], "denied_to": ["anonymous"]}]})
+        twin = plan["cases"][1]["id"]
+        self.assertTrue(len(twin) <= 64 and twin.endswith("-as-anonymous") and twin.startswith(label[:30]), twin)
+        dast.validate_plan(plan, False, absent="unset")
+
     def test_a_read_is_replayed_as_the_identities_it_is_denied_to(self):
         server, target = self.server()
         canary = hashlib.sha256(b"synthetic-private-canary").hexdigest()
