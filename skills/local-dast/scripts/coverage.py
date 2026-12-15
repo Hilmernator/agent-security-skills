@@ -132,10 +132,15 @@ def identity(case):
     return "@".join([who, *tenant])
 
 
+def reports(out):
+    """The report.json of every run under out, at any depth: a folder of runs may hold folders of runs."""
+    return [path for path in Path(out).glob("**/report.json") if "private" not in path.relative_to(out).parts]
+
+
 def ran_cases(out):
     """(method, path with every {name} as one segment, identity, case id, worked) for each case that got an answer in any run under out.
     `worked` says the case passed with a success status: the route did its work for that caller."""
-    for report in sorted(Path(out).glob("*/report.json")):
+    for report in sorted(reports(out)):
         plan = report.parent / "private" / "plan.json"
         if not plan.is_file():
             continue
@@ -154,7 +159,7 @@ def blocked(out, waived):
     failed (with its status), else the reason the runner gave. A chain is open until a later run sends its cases, or
     questions.json's `blocked` names the case with what was tried."""
     answered, waiting = set(), {}
-    for report in sorted(Path(out).glob("*/report.json"), key=lambda path: path.stat().st_mtime):
+    for report in sorted(reports(out), key=lambda path: path.stat().st_mtime):
         plan = report.parent / "private" / "plan.json"
         cases = {case["id"]: case for case in json.loads(plan.read_text())["cases"]} if plan.is_file() else {}
         rows = {row["id"]: row for row in json.loads(report.read_text())["cases"]}
@@ -186,7 +191,7 @@ LIBRARY = re.compile(r"jquery|\.min\.js|/libs?/|node_modules|vendor|polyfill|i18
 def unread_scripts(out):
     """The scripts of the instance's own that its pages load and no run fetched."""
     loaded, read = set(), set()
-    for har in Path(out).glob("*/private/traffic.har"):
+    for har in Path(out).glob("**/private/traffic.har"):
         for entry in json.loads(har.read_text())["log"]["entries"]:
             page = urlsplit(entry["request"]["url"])
             read.add(page.path)
@@ -206,7 +211,7 @@ def announced(out):
     """(method or None, path) for each path the instance announced in an answer under out: the paths of an OpenAPI or Swagger
     document, and API paths written in the scripts and pages it served."""
     texts = [path.read_text(errors="replace") for path in Path(out).glob("**/openapi.json")]
-    for har in Path(out).glob("*/private/traffic.har"):
+    for har in Path(out).glob("**/private/traffic.har"):
         for entry in json.loads(har.read_text())["log"]["entries"]:
             content = entry["response"].get("content", {})
             text = content.get("text", "")

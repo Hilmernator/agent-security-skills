@@ -50,6 +50,7 @@ from urllib.parse import parse_qsl, quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dast  # noqa: E402  the runner beside this one: its plan checks and its cut of a plan to what a case needs
+import coverage  # noqa: E402  its list of the runs under a folder
 import peek  # noqa: E402  its reading of what a page says about the request
 
 PLAIN = re.compile(r"[A-Za-z0-9_.~-]{1,40}\Z")
@@ -58,7 +59,7 @@ SIGNS = ["SQL syntax", "SQLSTATE", "syntax error at or near", "unterminated quot
          "sqlite3.", "psycopg", "Traceback (most recent call last)", "java.lang.", "freemarker", "groovy.lang", "javax.el",
          "<b>Warning</b>:", "<b>Fatal error</b>", ") gid=", "root:x:0:0", "[boot loader]"]
 # The links the scheme kind sends, as a page that kept them writes them: exactly these, since many apps use javascript: links of their own.
-LINKS = [f'href="javascript:alert({PRODUCT})"', 'href="data:text/html,dast"']
+LINKS = ['href="javascript:alert(document.domain)"', 'href="data:text/html,dast"']
 KINDS = {  # name: (value from the original and the variant's id, the words its answer must not hold)
     "quote": (lambda value, tag: f"{value}'\"", lambda tag: SIGNS),
     "expr": (lambda value, tag: "{{9871*13}}${9871*13}#{9871*13}<%=9871*13%>%{9871*13}", lambda tag: [PRODUCT, *SIGNS]),
@@ -66,7 +67,7 @@ KINDS = {  # name: (value from the original and the variant's id, the words its 
     "cmd": (lambda value, tag: f"{value};id;`id`$(id)|id", lambda tag: SIGNS),
     "markup": (lambda value, tag: f"{value}<dast-{tag}>", lambda tag: [f"<dast-{tag}>", *SIGNS[:-3]]),
     # a link a sanitizer should drop: rendered from Markdown or kept in HTML, it runs or loads what the writer chose
-    "scheme": (lambda value, tag: f"[dast](javascript:alert({PRODUCT})) <a href=\"data:text/html,dast\">dast</a>",
+    "scheme": (lambda value, tag: "[dast](javascript:alert(document.domain)) <a href=\"data:text/html,dast\">dast</a>",
                lambda tag: [*LINKS, *SIGNS[:-3]]),
     # A pair that differs in one digit: a query that takes the value as code answers the true one as it answered the original
     # and the false one otherwise, where a value taken as data gets the same answer to both. Compared in --triage.
@@ -132,7 +133,7 @@ def views(plan, report):
 def worked(out):
     """(plan, case, status, views) for each case that passed with a success status, newest run first, each request shape once."""
     seen = set()
-    for report in sorted(Path(out).glob("*/report.json"), key=lambda path: path.stat().st_mtime, reverse=True):
+    for report in sorted(coverage.reports(out), key=lambda path: path.stat().st_mtime, reverse=True):
         source = report.parent / "private" / "plan.json"
         if not source.is_file():
             continue
@@ -424,7 +425,7 @@ def harvest(out):
                 if value not in found[who][kind]:
                     found[who][kind].append(value)
 
-    for report in Path(out).glob("*/report.json"):
+    for report in coverage.reports(out):
         source, har = report.parent / "private" / "plan.json", report.parent / "private" / "traffic.har"
         if not source.is_file() or not har.is_file():
             continue
@@ -500,7 +501,7 @@ def refused_for(out):
     """(plan, case, names) for each case that expected success and got a 400 or 422 whose answer names what it lacks, each
     request once."""
     done = set()
-    for report in sorted(Path(out).glob("*/report.json"), key=lambda path: path.stat().st_mtime, reverse=True):
+    for report in sorted(coverage.reports(out), key=lambda path: path.stat().st_mtime, reverse=True):
         source, har = report.parent / "private" / "plan.json", report.parent / "private" / "traffic.har"
         if not source.is_file() or not har.is_file():
             continue
@@ -530,7 +531,9 @@ def refused_for(out):
 def sent_values(out):
     """{name: [values]} that the runs' requests sent under each query, form and JSON field name."""
     values = {}
-    for source in Path(out).glob("*/private/plan.json"):
+    for source in (run.parent / "private" / "plan.json" for run in coverage.reports(out)):
+        if not source.is_file():
+            continue
         for case in json.loads(source.read_text())["cases"]:
             pairs = parse_qsl(case.get("path", "").partition("?")[2])
             pairs += [(key, value) for body in (case.get("form"), case.get("json")) if isinstance(body, dict) for key, value in body.items()
@@ -585,7 +588,7 @@ COMPOSED = {
 def refused_statements(out):
     """(plan, case, place, key, value) for each refused case (400, 403, 422) that sent a statement, each request once."""
     done = set()
-    for report in sorted(Path(out).glob("*/report.json"), key=lambda path: path.stat().st_mtime, reverse=True):
+    for report in sorted(coverage.reports(out), key=lambda path: path.stat().st_mtime, reverse=True):
         source = report.parent / "private" / "plan.json"
         if not source.is_file():
             continue
@@ -681,7 +684,7 @@ def triage(out):
     failed on the status alone is marked `breaks on any change`: the app rejects odd input loudly, which is weak evidence.
     Only the markers this script sent are named; nothing of the answers is shown."""
     rows = []
-    for report in sorted(Path(out).glob("*/report.json")):
+    for report in sorted(coverage.reports(out)):
         har = report.parent / "private" / "traffic.har"
         bodies, answers = {}, {}
         for entry in json.loads(har.read_text())["log"]["entries"] if har.is_file() else []:
@@ -703,6 +706,12 @@ def triage(out):
                      + (["link"] if any(link in body for link in LINKS) else []))
             words = [word for word in SIGNS if word in body and word not in ACTED]
             case = cases.get(name, {})
+            # what the request it came from got as well says nothing about the variant: a page that always names java.lang
+            source = bodies.get((case.get("after") or [None])[0])
+            if source is not None and not name.startswith(("seen-", "d", "x")) and "-h-" not in name:
+                marks, words = [mark for mark in marks if mark not in source or mark == "markup"], [word for word in words if word not in source]
+                if not marks and not words and row.get("status") in case.get("expect_status", []):
+                    continue
             rows.append({"case": name, "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": row.get("status"),
                          "signal": ("acted" if 200 <= (row.get("status") or 0) < 300 else "status") if name[0] in "dc"
                          else ("crossed" if 200 <= (row.get("status") or 0) < 300 and not refused_in_body(body) and not ignored(name, case, answers)
