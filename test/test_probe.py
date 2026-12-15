@@ -40,6 +40,10 @@ class Exposed(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/openapi.json":
             return self.answer(200, json.dumps(SPEC).encode(), "application/json")
+        if self.path == "/api/_openapi":  # a description the app shows only to a signed-in user
+            if self.headers.get("Authorization") != "Bearer dast-secret-value":
+                return self.answer(401, b"sign in")
+            return self.answer(200, json.dumps(SPEC).encode(), "application/json")
         if self.path == "/.git/config":
             return self.answer(200, b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.invalid/x.git\n")
         if self.path == "/backup.zip":
@@ -204,7 +208,11 @@ class ProbeTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("schemathesis"), "schemathesis not installed")
     def test_schemathesis_finds_the_server_error_and_sends_no_write_without_the_flag(self):
         token = "Bearer dast-secret-value"
-        code, summary = probe("schema", self.origin, self.origin + "/openapi.json", "--out", self.out, "--seconds", "30",
+        # The description is read as the first identity: Schemathesis alone would load it without the header and stop.
+        code, said = probe("schema", self.origin, self.origin + "/api/_openapi", "--out", self.out, "--seconds", "30")
+        self.assertEqual(code, 2, said)
+        self.assertIn("pass --as", json.dumps(said))
+        code, summary = probe("schema", self.origin, self.origin + "/api/_openapi", "--out", self.out, "--seconds", "30",
                               "--as", "owner", "Authorization", "DAST_PROBE_TEST", env={"DAST_PROBE_TEST": token})
         self.assertEqual(code, 0)
         self.assertIn("GET /items/{id}", {operation for row in summary["found"] if row["code"] == "ST101" for operation in row["operations"]})

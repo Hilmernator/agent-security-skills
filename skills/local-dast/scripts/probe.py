@@ -380,8 +380,29 @@ def check_location(origin, location):
         raise ValueError(f"no such API description: {location}")
 
 
+def described(private, who, location):
+    """A description at a URL, fetched as the first identity into the private folder: an app may serve it only to a signed-in
+    user, and Schemathesis loads it without the identities' headers. A file is used as it is."""
+    if not location.startswith(("http://", "https://")):
+        return location
+    request = Request(location, headers={who[0][1]: who[0][2]} if who else {})
+    try:
+        with build_opener(NoRedirect, loopback_tls()).open(request, timeout=30) as answer:
+            text = answer.read(20 * 1024 * 1024)
+    except (HTTPError, URLError, OSError) as error:
+        raise ValueError(f"the API description could not be read ({getattr(error, 'code', type(error).__name__)}); pass --as with an identity that may read it, or a file") from None
+    try:
+        json.loads(text)
+        name = "openapi.json"
+    except ValueError:
+        name = "openapi.yaml"
+    (private / name).write_bytes(text)
+    return str(private / name)
+
+
 def schema(origin, private, who, seconds, writes, location):
     raw = private / "schemathesis.json"
+    location = described(private, who, location)
     argv = [tool("schemathesis")]
     if who:
         auth = private / "auth.json"
@@ -404,9 +425,11 @@ def schema(origin, private, who, seconds, writes, location):
     if report.get("stop_reason") == "max_time":
         status = "time-spent"  # Schemathesis repeats until its time is spent: the end of the budget, not a cut.
     found = [{key: failure.get(key) for key in ("code", "title", "severity", "count", "operations")} for failure in report.get("failures", [])]
-    extra = {"tested": report.get("operations", {}).get("tested"), "selected": report.get("operations", {}).get("selected"),
-             "phases": {name: phase.get("status") for name, phase in report.get("phases", {}).items()},
-             "warnings": sorted(name for name, items in report.get("warnings", {}).items() if items), "errors": len(report.get("errors", []))}
+    operations = report.get("operations") or {}  # null when the description could not be loaded
+    extra = {"tested": operations.get("tested"), "selected": operations.get("selected"),
+             "phases": {name: (phase or {}).get("status") for name, phase in (report.get("phases") or {}).items()},
+             "warnings": sorted(name for name, items in (report.get("warnings") or {}).items() if items),
+             "errors": [error.get("title") for error in report.get("errors") or [] if isinstance(error, dict)]}
     return status, found, extra
 
 
