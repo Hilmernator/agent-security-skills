@@ -21,7 +21,11 @@ field that carries JSON as text is varied inside. Each value also gets a conditi
 (`7 AND 1=1`, `7 AND 1=2`): --triage names the parameter whose true condition was answered as the original and whose false
 one otherwise. A write whose value is an address is sent again with each address inside, and then the plan's request that
 makes the app use what it saved (a path word like test, sync, deliver or health, below the write or naming a value it takes)
-is fired: its answer must not hold the file or the metadata, and should answer as it did. Past --max (900), the bypasses,
+is fired: its answer must not hold the file or the metadata, and should answer as it did. Every id an identity used or was
+shown (a path segment after a resource's name, a query or JSON field named like an id, an id field of a JSON answer, a link
+in a page) is kept by kind, and each request that worked is sent again with ids of its kind that only another identity saw
+(`x…` cases); a success there reaches another identity's object, and --triage marks it `crossed`. An identity is the
+credential a case carries, else its session's sign-in. Past --max (900), the bypasses,
 headers and triggers go first, then every request's first parameter before any request's second.
 
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N}; exit 2 when the out folder holds no case that worked.
@@ -33,6 +37,7 @@ this script sent that came back. Counted apart, as weak: a parameter that fails 
 answer to one kind on five or more requests (the app's input filter, not the handler).
 """
 
+import base64
 import json
 import re
 import sys
@@ -341,6 +346,135 @@ def denials(plan, case, number):
         yield varied
 
 
+# The ids each identity was shown or used: a value one identity never saw, sent in another's request where a value of its
+# kind goes, must be refused. A success there reaches another identity's object.
+IDLIKE = re.compile(r"[0-9]{1,12}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{8,40}\Z")
+IDKEY = re.compile(r"(?:^|_|-)(?:id|uid|uuid|key|slug|oid|sha)$|(?:Id|Uid|UUID|Key)$")
+LINK = re.compile(r"""href=["'](/[^"'?#]{1,200})""")
+USERISH = re.compile(r"user|login|email|name|account", re.I)
+SWAPS = 2  # values of one kind from one other identity
+
+
+def identity(plan, case):
+    """Who asks a case, across runs that name it differently: the variables of a credential the case carries itself, else
+    the user its session's sign-in names, the variables its credentials come from, or the session's name without a number
+    at the end."""
+    own = sorted(variable for key, variable in case.get("headers_env", {}).items() if key.lower() in ("authorization", "cookie", "x-api-key", "private-token"))
+    if own:
+        return "+".join(own)
+    session = case.get("session")
+    if not session:
+        return "anonymous"
+    for case in plan["cases"]:
+        if case.get("session") == session:
+            for body in (case.get("json"), case.get("form")):
+                if isinstance(body, dict):
+                    for key, value in body.items():
+                        if USERISH.search(key) and isinstance(value, str) and not value.startswith("{"):
+                            return value.lower()
+            variables = sorted({*case.get("headers_env", {}).values(), *case.get("form_env", {}).values(), *case.get("json_env", {}).values()})
+            return "+".join(variables) if variables else re.sub(r"[0-9]+\Z", "", session)
+    return session
+
+
+def idlike(value):
+    """An id, or a whole {name} filled from an answer."""
+    return bool(IDLIKE.fullmatch(str(value)) or dast.WHOLE.match(str(value)))
+
+
+def slots(path):
+    """(index, kinds) for each id-like segment of a path: named by the segment before it, and by the one before that when
+    that one is itself a word like uid."""
+    segments = path.split("?")[0].split("/")
+    for index in range(2, len(segments)):
+        if idlike(segments[index]) and not idlike(segments[index - 1]) and "{" not in segments[index - 1]:
+            before = segments[index - 1].lower()
+            if IDKEY.search(before) or before in ("id", "uid", "key"):  # /dashboards/uid/<x>: a uid of a dashboard, not of anything
+                if index > 2 and "{" not in segments[index - 2]:
+                    yield index, {f"{before}@{segments[index - 2].lower()}"}
+            else:
+                yield index, {before, f"id@{before}"}
+
+
+def harvest(out):
+    """{identity: {kind: [values]}} and {identity: values seen}: from the paths and query values of every request that
+    worked, the id fields of every JSON answer and the links of every page."""
+    found, seen = {}, {}
+
+    def keep(who, kinds, value):
+        value = str(value)
+        if IDLIKE.fullmatch(value):
+            for kind in kinds:
+                found.setdefault(who, {}).setdefault(kind, [])
+                if value not in found[who][kind]:
+                    found[who][kind].append(value)
+
+    for report in Path(out).glob("*/report.json"):
+        source, har = report.parent / "private" / "plan.json", report.parent / "private" / "traffic.har"
+        if not source.is_file() or not har.is_file():
+            continue
+        plan = json.loads(source.read_text())
+        cases = {case["id"]: case for case in plan["cases"]}
+        for entry in json.loads(har.read_text())["log"]["entries"]:
+            case = cases.get(entry.get("comment"))
+            if not case:
+                continue
+            who = identity(plan, case)
+            url, status = urlsplit(entry["request"]["url"]), entry["response"].get("status", 0)
+            content = entry["response"].get("content", {})
+            text = content.get("text", "")
+            if content.get("encoding") == "base64":
+                text = base64.b64decode(text).decode("utf-8", "replace")
+            # a value long enough to be one object's (a uuid, a key) counts as seen anywhere it shows; a short number only where an id goes
+            seen.setdefault(who, set()).update(re.findall(r"[A-Za-z0-9_-]{8,40}", url.path + "?" + url.query + " " + text))
+            if not 200 <= status < 300:
+                continue
+            for index, kinds in slots(url.path):
+                keep(who, kinds, url.path.split("/")[index])
+            for key, value in parse_qsl(url.query):
+                keep(who, {key.lower()}, value)
+            for link in LINK.findall(text)[:200]:
+                for index, kinds in slots(link):
+                    keep(who, kinds, link.split("/")[index])
+            try:
+                answer = json.loads(text)
+            except ValueError:
+                continue
+            literals = [part.lower() for part in url.path.split("/") if part and not IDLIKE.fullmatch(part)]
+            stack = [answer]
+            while stack and len(stack) < 5000:
+                item = stack.pop()
+                if isinstance(item, dict):
+                    for key, value in item.items():
+                        if isinstance(value, (dict, list)):
+                            stack.append(value)
+                        elif IDKEY.search(key) and not isinstance(value, bool):
+                            keep(who, {key.lower(), *(f"{key.lower()}@{part}" for part in literals), *(f"id@{part}" for part in literals if key == "id")}, value)
+                elif isinstance(item, list):
+                    stack.extend(item[:100])
+    return found, seen
+
+
+def swaps(plan, case, number, found, seen):
+    """The case again with another identity's ids where its own go: in the path, in a query value, in a JSON id field."""
+    mine = identity(plan, case)
+    base = {key: item for key, item in case.items() if key in KEPT}
+    places = [("segment", index, kinds) for index, kinds in slots(case["path"])]
+    places += [("query", key, {key.lower()}) for key, value in parse_qsl(case["path"].partition("?")[2]) if IDKEY.search(key) and idlike(value)]
+    if isinstance(case.get("json"), dict):
+        places += [("json", (key,), {key.lower()}) for key, value in case["json"].items() if IDKEY.search(key) and idlike(value)]
+    for count, (place, key, kinds) in enumerate(places):
+        for turn, (other, theirs) in enumerate(sorted(found.items())):
+            if other == mine:
+                continue
+            own = {value for kind in kinds for value in found.get(mine, {}).get(kind, [])} | seen.get(mine, set())
+            values = [value for kind in sorted(kinds) for value in theirs.get(kind, []) if value not in own]
+            for letter, value in zip("ab", list(dict.fromkeys(values))[:SWAPS]):
+                varied = changed(base, place, key, int(value) if place == "json" and isinstance(case["json"][key[0]], int) and value.isdigit() else value)
+                varied.update({"id": f"x{number}-{count}-{chr(97 + turn % 26)}{letter}", "expect_status": NOT_SUCCESS, "forbid_text": SIGNS, "after": [case["id"]]})
+                yield varied
+
+
 def cut(plan, chosen):
     """plan cut to what the chosen cases need, without the replays the runner writes out itself."""
     bare = [{key: item for key, item in case.items() if key not in ("denied_to", "denied_status")} for case in plan["cases"]]
@@ -393,7 +527,7 @@ def triage(out):
             content = entry["response"].get("content", {})
             text = content.get("text", "")
             if content.get("encoding") == "base64":
-                text = __import__("base64").b64decode(text).decode("utf-8", "replace")
+                text = base64.b64decode(text).decode("utf-8", "replace")
             bodies[entry.get("comment")] = text
             answers[entry.get("comment")] = (entry["response"].get("status"), text)
         plan = report.parent / "private" / "plan.json"
@@ -401,7 +535,7 @@ def triage(out):
         rows += booleans(cases, answers)
         for row in json.loads(report.read_text())["cases"]:
             name = row["id"]
-            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|d\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z", name):
+            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|d\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z", name):
                 continue
             body = bodies.get(name, "")
             marks = [mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
@@ -409,6 +543,7 @@ def triage(out):
             case = cases.get(name, {})
             rows.append({"case": name, "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": row.get("status"),
                          "signal": ("acted" if 200 <= (row.get("status") or 0) < 300 else "status") if name.startswith("d")
+                         else ("crossed" if 200 <= (row.get("status") or 0) < 300 else "status") if name.startswith("x")
                          else "acted" if marks or "-h-" in name else "interpreter" if words else "status", "markers": marks + words,
                          **({"variant_of": case["after"][0]} if case.get("after") else {})})
     by_parameter = {}
@@ -427,15 +562,15 @@ def triage(out):
     for row in rows:
         if re.match(r"m\d+-\d+-[a-z]+\Z", row["case"]) and row["signal"] != "acted" and len(spread[(row["case"].rsplit("-", 1)[1], row["status"], tuple(row["markers"]))]) >= 5:
             row["signal"] = "app-wide answer"
-    rank = {"acted": 0, "interpreter": 1, "status": 2, "app-wide answer": 3, "breaks on any change": 4}
+    rank = {"acted": 0, "crossed": 1, "interpreter": 2, "status": 3, "app-wide answer": 4, "breaks on any change": 5}
     return sorted(rows, key=lambda row: (rank[row["signal"]], row["case"]))
 
 
 def main(argv):
     if len(argv) == 3 and argv[1] == "--triage":
         found = triage(argv[2])
-        counts = {signal: sum(row["signal"] == signal for row in found) for signal in ("acted", "interpreter", "status", "app-wide answer", "breaks on any change")}
-        print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "interpreter", "status")][:40]}, indent=1))
+        counts = {signal: sum(row["signal"] == signal for row in found) for signal in ("acted", "crossed", "interpreter", "status", "app-wide answer", "breaks on any change")}
+        print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "crossed", "interpreter", "status")][:40]}, indent=1))
         return 0
     if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--max"):
         print(__doc__, file=sys.stderr)
@@ -445,8 +580,11 @@ def main(argv):
     where.mkdir(parents=True, exist_ok=True)
     plans, made, asked, left = [], 0, 0, 0
     groups = {}  # the variants of the cases of one plan share its sign-ins and its pages, so they are packed into as few plans as fit
+    found, seen = harvest(argv[1])
     for number, (plan, case, status, pages) in enumerate(worked(argv[1])):
         made_here = list(denials(plan, case, number)) if status in (401, 403) else list(variants(plan, case, status, number))
+        if 200 <= status < 300:
+            made_here += swaps(plan, case, number, found, seen)
         groups.setdefault(id(plan), (plan, pages, []))[2].append((case, made_here))
     # When there are more variants than --max, every request gets its strongest kinds before any request gets the rest:
     # bypasses and headers of elsewhere, then a quote, an expression and the addresses inside, then the others.
@@ -459,7 +597,7 @@ def main(argv):
             for turn, variant in enumerate(more):
                 name = variant["id"]
                 number, count = re.match(r"[a-z](\d+)-(\d+)?", name).groups()
-                rank = (0 if name[0] == "f" or "-h-" in name or re.search(r"-(slash|encoded|sel-.*)\Z", name) else 2 if name[0] == "d"
+                rank = (0 if name[0] in "fx" or "-h-" in name or re.search(r"-(slash|encoded|sel-.*)\Z", name) else 2 if name[0] == "d"
                         else first.get(name.rsplit("-", 1)[1], 2))
                 order.append((rank, int(count or 0), int(number), turn, name))
     chosen_ids = {item[-1] for item in sorted(order)[:most]}

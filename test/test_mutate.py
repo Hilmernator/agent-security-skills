@@ -112,6 +112,35 @@ class Gate(Shop):
         return super().do_POST()
 
 
+class Docs(Shop):
+    """Two users with a document each. The list shows each user their own; `/docs/<id>` reads any document, `/safe/<id>` only
+    the caller's."""
+
+    owners = {"41": "bob", "57": "carol"}
+
+    def who(self):
+        found = re.search(r"sid=(bob|carol)", self.headers.get("Cookie", ""))
+        return found and found.group(1)
+
+    def do_GET(self):
+        user, parts = self.who(), self.path.split("/")
+        if not user:
+            return self.answer(401, "sign in")
+        if self.path == "/docs":
+            return self.answer(200, json.dumps([{"id": int(key), "title": "a document"} for key, owner in self.owners.items() if owner == user]))
+        if len(parts) == 3 and parts[1] in ("docs", "safe") and parts[2] in self.owners:
+            if parts[1] == "safe" and self.owners[parts[2]] != user:
+                return self.answer(404, "no such document")
+            return self.answer(200, json.dumps({"title": "a document"}))
+        return self.answer(404, "no such page")
+
+    def do_POST(self):
+        sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        if self.path == "/login" and sent.get("user") in ("bob", "carol"):
+            return self.answer(200, "welcome", [("Set-Cookie", f"sid={sent['user']}; Path=/")])
+        return self.answer(401, "no")
+
+
 class MutateTests(unittest.TestCase):
     def setUp(self, handler=Shop):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -163,7 +192,7 @@ class MutateTests(unittest.TestCase):
         ranked = {(row["case"].rsplit("-", 1)[1], row["signal"]) for row in mutate.triage(self.out / "mutated") if row["path"].startswith("/search")}
         self.assertEqual(ranked, {("markup", "acted"), ("quote", "interpreter"), ("sqltrue", "interpreter"), ("sqlfalse", "interpreter")})
         signals = [row["signal"] for row in mutate.triage(self.out / "mutated")]
-        self.assertEqual(signals, sorted(signals, key=["acted", "interpreter", "status", "app-wide answer", "breaks on any change"].index))
+        self.assertEqual(signals, sorted(signals, key=["acted", "crossed", "interpreter", "status", "app-wide answer", "breaks on any change"].index))
         self.assertFalse([row for row in reports if row["id"].startswith("d") and row["state"] != "pass"])
         quiet = [row for row in reports if row["id"].startswith("m") and any(case["id"] == row["id"] and case["path"].startswith("/items/") for case in varied)]
         self.assertTrue(quiet and all(row["state"] == "pass" for row in quiet), quiet)
@@ -223,6 +252,28 @@ class MutateTests(unittest.TestCase):
         # The hook took a file address, and its test read the file back; the loopback address was delivered where the original was not.
         self.assertIn("acted", {row["signal"] for name, row in rows.items() if name.endswith("-file-fire0")}, rows.keys())
         self.assertIn("status", {row["signal"] for name, row in rows.items() if name.endswith("-loopback-fire0")}, rows.keys())
+
+    def test_an_id_another_identity_was_shown_is_sent_where_the_first_sends_its_own(self):
+        self.doCleanups()
+        self.setUp(Docs)
+        plan = {"target": self.target, "cases": [
+            {"id": "bob-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "carol-in", "method": "POST", "path": "/login", "session": "carol", "json": {"user": "carol"}, "expect_status": [200]},
+            {"id": "bob-docs", "path": "/docs", "session": "bob", "requires": ["bob-in"], "expect_status": [200]},
+            {"id": "carol-docs", "path": "/docs", "session": "carol", "requires": ["carol-in"], "expect_status": [200]},
+            {"id": "bob-doc", "path": "/docs/41", "session": "bob", "requires": ["bob-in"], "expect_status": [200]},
+            {"id": "bob-safe", "path": "/safe/41", "session": "bob", "requires": ["bob-in"], "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        with patch("sys.stdout") as printed:
+            self.assertEqual(mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans")]), 0)
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        for name in told["plans"]:
+            with patch.object(dast, "INTERVAL", 0):
+                dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "mutated")
+        rows = mutate.triage(self.out / "mutated")
+        # carol's document, listed to her only, was read by bob on the route that checks no owner; the twin refused it
+        self.assertEqual({(row["path"], row["signal"]) for row in rows if row["case"].startswith("x")}, {("/docs/57", "crossed")})
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):
