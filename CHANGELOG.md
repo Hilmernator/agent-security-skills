@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: a route list handed over in place of the source (method and path per line) is taken as the start of `routes.json`, with everything else about each route learned from the instance.
 - local-dast: `mutate.py` and `coverage.py` read every run under the folder they are given, at any depth, so runs kept in folders of their own (one for injection plans, one per identity) are varied, triaged and counted too; before, only runs one level down were. `--triage` sets aside a marker the original answer held as well (a page that always names `java.lang.`), and the scheme kind's link no longer carries the arithmetic marker its echo was taken for.
 - local-dast: a case's `like` names an earlier case whose answer it must match in status and words once scripts, attribute values, long tokens, numbers and the values each request sent are set aside; a mismatch names up to six differing words in the row's `differs`. `same_as` compares bytes, so two failed sign-ins on a page with a form token never matched, and a one-letter difference that tells a known account apart went unseen.
 - local-dast: `mutate.py` composes a refused statement to depth two (a CTE, a subquery or a `UNION` inside another), and `--triage` calls a swap `crossed` only when its answer differs from the request it came from, digits and long tokens aside: an app that ignores the id it was sent answers both alike.
