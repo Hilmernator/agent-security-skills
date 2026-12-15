@@ -7,7 +7,8 @@ and writes plans into the plans folder (mutate-01.json, ...) for dast.py. Each p
 sign-in, the cases its values come from) and, for each parameter of a case that worked (a query value, a form field, a JSON
 value, an id in the path), one variant per kind below. A variant fails its assertion when the answer is a server error, shows
 an interpreter's or a stack trace's words, evaluates the arithmetic it was sent, returns a system file, or writes the markup
-back unescaped: each failed variant is a candidate. Sign-ins are varied in a session of their own, so a failed variant does
+back unescaped: each failed variant is a candidate. A value that is a URL is also sent as an address inside (the instance
+itself, `[::]`, a file, cloud metadata), and the answer must refuse it. Sign-ins are varied in a session of their own, so a failed variant does
 not sign the run's identities out. Deletes, races, witnesses and env-filled fields are left as they are.
 
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N}; exit 2 when the out folder holds no case that worked.
@@ -34,6 +35,11 @@ KINDS = {  # name: (value from the original, the words its answer must not hold)
     "markup": (lambda value: f"{value}<dast-{PRODUCT}>", [f"<dast-{PRODUCT}>", *SIGNS[:-3]]),
 }
 REFUSALS = [400, 401, 403, 404, 405, 409, 413, 415, 422]
+URL = re.compile(r"[a-z][a-z0-9+.-]*://", re.I)
+# A value that is an address the server will call or open gets one the server must refuse to: itself, every address, a file,
+# a cloud's metadata. Accepted with success, the guard that should stand between a user's address and the inside is missing.
+INSIDE = {"loopback": "http://127.0.0.1:{port}/", "any": "http://[::]:{port}/", "file": "file:///etc/passwd",
+          "metadata": "http://169.254.169.254/latest/meta-data/"}
 KEPT = {"id", "path", "method", "headers", "headers_env", "json", "json_env", "form", "form_env", "multipart", "session", "requires", "timeout"}
 
 
@@ -138,6 +144,12 @@ def variants(plan, case, status, number):
             varied.update({"id": f"m{number}-{count}-{kind}", "expect_status": statuses, "forbid_text": words,
                            "after": [case["id"]]})
             yield varied
+        if isinstance(value, str) and URL.match(value):
+            port = str(urlsplit(plan["target"]).port)
+            for kind, address in INSIDE.items():
+                varied = changed(base, place, key, address.replace("{port}", port))
+                varied.update({"id": f"m{number}-{count}-{kind}", "expect_status": REFUSALS, "forbid_text": SIGNS, "after": [case["id"]]})
+                yield varied
 
 
 def cut(plan, chosen):

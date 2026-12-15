@@ -47,6 +47,8 @@ class Shop(BaseHTTPRequestHandler):
         sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/login" and sent.get("user") == "bob":
             return self.answer(200, "welcome", [("Set-Cookie", "sid=bob; Path=/")])
+        if self.path == "/hooks" and "sid=bob" in self.headers.get("Cookie", ""):
+            return self.answer(201, "saved")  # any address at all, the server's own included
         self.answer(401, "no")
 
 
@@ -67,16 +69,17 @@ class MutateTests(unittest.TestCase):
             {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
             {"id": "search", "path": "/search?q=lamp", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
             {"id": "item", "path": "/items/7", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "hook", "method": "POST", "path": "/hooks", "session": "bob", "requires": ["sign-in"], "json": {"url": "https://example.test/in"}, "expect_status": [201]},
             {"id": "refused", "path": "/items/7", "expect_status": [401]}]}
         with patch.object(dast, "INTERVAL", 0):
             dast.run(plan, writes=True, out=self.out / "runs")
         with patch("sys.stdout") as printed:
             self.assertEqual(mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans")]), 0)
         told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
-        self.assertEqual((told["parameters"], told["left_out"]), (3, 0))  # the query, the id in the path, the sign-in's user; not the refused read
+        self.assertEqual((told["parameters"], told["left_out"]), (4, 0))  # the query, the id in the path, the sign-in's user, the address; not the refused read
         cases = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"]]
         varied = [case for case in cases if case["id"].startswith("m")]
-        self.assertEqual(len(varied), 5 + 4 + 5)  # no markup in a path segment
+        self.assertEqual(len(varied), 5 + 4 + 5 + 5 + 4)  # no markup in a path segment; an address is also sent as four inside
         # A sign-in is varied in a session of its own, so the identity the other variants use stays signed in.
         self.assertEqual({case["session"] for case in varied if case["path"] == "/login"} & {"bob"}, set())
         reports = []
@@ -87,6 +90,9 @@ class MutateTests(unittest.TestCase):
         failed = {row["id"].rsplit("-", 1)[1] for row in reports if row["id"].startswith("m") and row["state"] == "assertion-failed"
                   and any(case["id"] == row["id"] and case["path"].startswith("/search") for case in varied)}
         self.assertEqual(failed, {"quote", "markup"})  # the SQL error and the markup written back; the arithmetic and the path were not acted on
+        inside = {row["id"].rsplit("-", 1)[1] for row in reports if row["state"] == "assertion-failed"
+                  and any(case["id"] == row["id"] and case["path"] == "/hooks" for case in varied)}
+        self.assertEqual(inside, {"loopback", "any", "file", "metadata"})  # the hook takes any address; the other kinds only had to not break it
         quiet = [row for row in reports if row["id"].startswith("m") and any(case["id"] == row["id"] and case["path"].startswith("/items/") for case in varied)]
         self.assertTrue(quiet and all(row["state"] == "pass" for row in quiet), quiet)
 
