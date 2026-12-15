@@ -166,6 +166,9 @@ class MutateTests(unittest.TestCase):
         for name in ("runs", "mutated"):
             (self.out / name).mkdir()
 
+    def test_triage_takes_a_case_whose_after_list_is_empty(self):
+        self.assertEqual(list(mutate.booleans({"m1-1-sqltrue": {"after": []}, "plain": {}}, {"m1-1-sqltrue": (200, 10), "plain": (200, 10)})), [])
+
     def test_each_parameter_of_a_request_that_worked_is_sent_again_with_what_an_interpreter_or_a_path_acts_on(self):
         plan = {"target": self.target, "cases": [
             {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},

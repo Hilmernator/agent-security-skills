@@ -670,7 +670,7 @@ def booleans(cases, answers):
     for name, answer in answers.items():
         match = re.fullmatch(r"(m\d+-\d+)-sqltrue", name or "")
         other = answers.get(f"{match.group(1)}-sqlfalse") if match else None
-        source = answers.get(cases.get(name, {}).get("after", [None])[0])
+        source = answers.get((cases.get(name, {}).get("after") or [None])[0])
         if other and source and not differ(answer, source) and differ(answer, other):
             case = cases[name]
             yield {"case": f"{match.group(1)}-boolean", "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": other[0],
