@@ -105,6 +105,8 @@ class Vulnerable(BaseHTTPRequestHandler):
                                extra=[("Set-Cookie", "sid=abc; Path=/")])
         if url.path == "/me":
             value = self.headers.get("Authorization", "")[len("Bearer "):]
+            if not value:  # an API that keeps its JWT in a cookie
+                value = next((part.strip()[3:] for part in self.headers.get("Cookie", "").split(";") if part.strip().startswith("at=")), "")
             try:
                 head, body, signature = value.split(".")
                 header = json.loads(base64.urlsafe_b64decode(head + "=" * (-len(head) % 4)))
@@ -124,7 +126,20 @@ def _login(self):
     self.answer(303 if good else 200, "" if good else "Login failed", extra=[("Location", "/"), ("Set-Cookie", "sid=signed-in; Path=/")] if good else ())
 
 
-Vulnerable.do_POST = lambda self: _login(self) if self.path == "/login" else self.answer(404, "none")
+def _api_login(self):
+    """An API sign-in that answers with JWTs: in its JSON (the refresh token first), or in a cookie."""
+    length = int(self.headers.get("Content-Length", 0))
+    form = parse_qs(self.rfile.read(length).decode())
+    if form.get("user") != ["bob"] or form.get("password") != ["synthetic-pw"]:
+        return self.answer(401, '{"detail": "bad credentials"}', "application/json")
+    access, refresh = token({"sub": "1"}), token({"sub": "1", "type": "refresh"}, key=b"refresh-key-not-common")
+    if self.path == "/api/cookie-login":
+        return self.answer(200, '{"ok": true}', "application/json", extra=[("Set-Cookie", f"at={access}; Path=/; HttpOnly")])
+    self.answer(200, json.dumps({"refresh_token": refresh, "access_token": access, "token_type": "bearer"}), "application/json")
+
+
+Vulnerable.do_POST = lambda self: _login(self) if self.path == "/login" else _api_login(self) if self.path.startswith("/api/") \
+    else self.answer(404, "none")
 
 
 def probe(*args, env=None):
@@ -269,6 +284,19 @@ class AttackProbeTest(unittest.TestCase):
         self.assertTrue({"weak-signing-key", "alg-none", "forged-with-weak-key", "expired"} <= accepted, accepted)
         self.assertNotIn("signature-altered", accepted)
         self.assertNotIn("secret", json.dumps(summary).replace("secret\"", ""))
+
+    def test_the_jwt_probe_signs_in_and_takes_the_access_token_from_the_answer_or_a_cookie(self):
+        form = {"DAST_API_FORM": "user=bob&password=synthetic-pw"}
+        for path, carrier in (("/api/login", "Authorization"), ("/api/cookie-login", "Cookie")):
+            code, summary = probe("jwt", self.origin, "--path", "/me", "--sign-in", "user", path, "DAST_API_FORM", "--out", self.out, env=form)
+            self.assertEqual(code, 0, summary)
+            self.assertEqual(summary["signed_in"][0]["jwt_in"], carrier)
+            self.assertIn("alg-none", {row["variant"] for row in summary["found"]})
+            self.assertNotIn("eyJ", json.dumps(summary))
+        code, said = probe("jwt", self.origin, "--path", "/me", "--sign-in", "user", "/api/login", "DAST_API_FORM", "--out", self.out,
+                           env={"DAST_API_FORM": "user=bob&password=wrong"})
+        self.assertEqual(code, 2)
+        self.assertIn("no JWT", said)
 
 
 

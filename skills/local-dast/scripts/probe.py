@@ -7,12 +7,13 @@
   probe.py sql <origin> --path P --out DIR        sqlmap: SQL injection in the parameters of one request
   probe.py xss <origin> --path P --out DIR        dalfox: reflected, DOM and (with --view) stored XSS in one request
   probe.py browser <origin> --path P --out DIR    Playwright: what pages run in a browser (dialogs, outside requests, cookies, stored tokens)
-  probe.py jwt <origin> --path P --as ... --out DIR   forged and altered JWTs against one protected request
+  probe.py jwt <origin> --path P --as/--sign-in ... --out DIR   forged and altered JWTs against one protected request
 
 The origin is http://127.0.0.1:PORT. `--as NAME HEADER DAST_VARIABLE` sends a header as an identity (repeatable;
 for `schema`, two or more identities make Schemathesis replay each one's reads as the others). `--sign-in NAME PATH
 DAST_VARIABLE` signs in with a form instead (the page first, then the form held in the variable, with the token of
-`--csrf-field` added) and probes with the cookies it was given: pages behind a cookie session get the same probes. Each command prints a
+`--csrf-field` added) and probes with the cookies it was given: pages behind a cookie session get the same probes. For
+`jwt` it takes the access JWT the sign-in answered with (in its JSON or a cookie) as the identity instead. Each command prints a
 summary without bodies; raw output stays in <run>/private/.
 """
 import _python
@@ -40,6 +41,7 @@ import ssl  # noqa: E402
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 HEADER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}\Z")
 NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
+JWT_SHAPE = re.compile(r"eyJ[A-Za-z0-9_-]{2,}\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*")
 TAGS = re.compile(r"[a-z0-9-]{1,32}(,[a-z0-9-]{1,32}){0,19}\Z")
 PATHS = Path(__file__).with_name("paths.txt")
 INSTALL = {"ffuf": "brew install ffuf", "nuclei": "brew install nuclei, then nuclei -update-templates",
@@ -99,9 +101,36 @@ def hidden_value(page, field):
     return None
 
 
-def sign_in(origin, name, path, variable, csrf_field=None):
+def jwt_from(body, jar):
+    """(header, value) of the access JWT a sign-in handed out: a JWT in its JSON answer (a field named for access before
+    one named token, before any other; a refresh token is not the credential), else a cookie whose value is a JWT."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = None
+    found = []
+
+    def walk(value, key=""):
+        if isinstance(value, dict):
+            for inner, item in value.items():
+                walk(item, str(inner).lower())
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, key)
+        elif isinstance(value, str) and JWT_SHAPE.fullmatch(value):
+            found.append((2 if "refresh" in key else 0 if "access" in key else 1, value))
+    walk(data)
+    if found:
+        return "Authorization", "Bearer " + min(found, key=lambda item: item[0])[1]
+    cookies = sorted((("refresh" in cookie.name.lower(), cookie.name, cookie.value) for cookie in jar
+                      if JWT_SHAPE.fullmatch(cookie.value or "")))
+    return ("Cookie", f"{cookies[0][1]}={cookies[0][2]}") if cookies else None
+
+
+def sign_in(origin, name, path, variable, csrf_field=None, want_jwt=False):
     """(name, "Cookie", cookies) from signing in with a form, as a browser does: the page first (its cookies and, with
-    csrf_field, its token), then the form from a DAST_ variable. Nothing of the answer or the form is printed."""
+    csrf_field, its token), then the form from a DAST_ variable. With want_jwt, the identity is the access JWT the
+    sign-in answered with instead, as a bearer header or as its cookie. Nothing of the answer or the form is printed."""
     if not NAME.match(name) or not variable.startswith("DAST_"):
         raise ValueError("--sign-in takes a short lowercase name, the sign-in path and a DAST_ variable")
     form = os.environ.get(variable)
@@ -126,11 +155,16 @@ def sign_in(origin, name, path, variable, csrf_field=None):
     request = Request(origin + path, data=form.encode(), method="POST", headers={"Content-Type": "application/x-www-form-urlencoded"})
     try:
         with opener.open(request, timeout=10) as answer:
-            status = answer.status
+            status, body = answer.status, answer.read(2_000_000)
     except HTTPError as error:
-        status = error.code
+        status, body = error.code, error.read(2_000_000)
     except (URLError, OSError):
         raise ValueError(f"the sign-in at {path} did not answer")
+    if want_jwt:
+        found = jwt_from(body, jar)
+        if found is None:
+            raise ValueError(f"the sign-in at {path} answered {status} with no JWT in its JSON or cookies")
+        return (name, *found), {"name": name, "status": status, "jwt_in": found[0]}
     cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar)
     if not cookies:
         raise ValueError(f"the sign-in at {path} answered {status} and set no cookie")
@@ -278,12 +312,12 @@ def send(origin, path, method, header, value):
 
 def jwt(origin, private, who, seconds, writes, path, method):
     if len(who) != 1:
-        raise ValueError("jwt takes exactly one --as, whose value is a JWT (with or without 'Bearer ')")
+        raise ValueError("jwt takes exactly one --as or --sign-in, whose value is a JWT (alone, after 'Bearer ', or as a cookie's value)")
     _, header_name, value = who[0]
-    prefix = "Bearer " if value.startswith("Bearer ") else ""
-    token = value[len(prefix):]
-    if token.count(".") != 2:
+    match = JWT_SHAPE.search(value)
+    if match is None:
         raise ValueError("the identity's value is not a JWT")
+    prefix, token, suffix = value[:match.start()], match.group(), value[match.end():]
     if method != "GET" and not writes:
         raise ValueError("a jwt probe on a write needs --allow-writes")
     variants, header, claims = forged(token)
@@ -292,7 +326,7 @@ def jwt(origin, private, who, seconds, writes, path, method):
         variants += [("forged-with-weak-key", signed(header, {**claims, "dast": 1}, WEAK_KEYS[key])),
                      ("expired", signed(header, {**claims, "exp": 946684800, "iat": 946684700}, WEAK_KEYS[key]))]
     control, anonymous = send(origin, path, method, header_name, value), send(origin, path, method, header_name, None)
-    rows = [{"variant": name, "status": send(origin, path, method, header_name, prefix + forged_token)} for name, forged_token in variants]
+    rows = [{"variant": name, "status": send(origin, path, method, header_name, prefix + forged_token + suffix)} for name, forged_token in variants]
     accepted = [row["variant"] for row in rows if row["status"] is not None and 200 <= row["status"] < 300]
     (private / "jwt.json").write_text(json.dumps(rows))
     if not (control and 200 <= control < 300):
@@ -432,9 +466,11 @@ def main():
             raise ValueError("--csrf-field is a form field name")
         if args.csrf_page:
             request_path(args.csrf_page, None, "GET")
-        if args.sign_in and args.command in ("jwt", "schema"):
-            raise ValueError(f"{args.command} takes --as; --sign-in is for the cookie sessions of pages")
-        signed_in = [sign_in(origin, name, path, variable, args.csrf_field) for name, path, variable in args.sign_in or ()]
+        if args.sign_in and args.command == "schema":
+            raise ValueError("schema takes --as; --sign-in is for the cookie sessions of pages and for jwt")
+        # jwt signs in for the token the app hands out, so a token the runner took at sign-in need not be passed on
+        signed_in = [sign_in(origin, name, path, variable, args.csrf_field, want_jwt=args.command == "jwt")
+                     for name, path, variable in args.sign_in or ()]
         who = [identity for identity, _ in signed_in] + who
         if len({name for name, _, _ in who}) != len(who):
             raise ValueError("each --as and --sign-in needs a name of its own")
