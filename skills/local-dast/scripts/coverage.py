@@ -35,8 +35,12 @@ the reason the app gives it nothing to ask:
 
   unanswered      questions with no entry, or an entry with neither cases nor `why_not`
   unasked         questions whose cases did not run in any run under the out folder
+  blocked         cases that never got an answer in any run, grouped by the head of their chain: the required case
+                  that failed and its status (a 401, a 422 that names a field), or the runner's reason. Mend the head
+                  from what the app said and run the chain again; a chain given up on is named in questions.json as
+                  {"blocked": {"<case id>": "<what was tried>"}}
 
-Exit 0 when all six lists are empty, 1 otherwise, 2 when the input cannot be read.
+Exit 0 when all seven lists are empty, 1 otherwise, 2 when the input cannot be read.
 It reads the private plans for methods, paths and identity labels only, and prints none of their values.
 """
 import json
@@ -114,6 +118,31 @@ def ran_cases(out):
                 yield case.get("method", "GET"), path + ("?" + urlencode(query) if query else ""), identity(case), case["id"], worked
 
 
+def blocked(out, waived):
+    """Cases that never got an answer in any run under out, grouped by the head of their chain: the case they require that
+    failed (with its status), else the reason the runner gave. A chain is open until a later run sends its cases, or
+    questions.json's `blocked` names the case with what was tried."""
+    answered, waiting = set(), {}
+    for report in sorted(Path(out).glob("*/report.json"), key=lambda path: path.stat().st_mtime):
+        plan = report.parent / "private" / "plan.json"
+        cases = {case["id"]: case for case in json.loads(plan.read_text())["cases"]} if plan.is_file() else {}
+        rows = {row["id"]: row for row in json.loads(report.read_text())["cases"]}
+        for row in rows.values():
+            if row.get("state") in ("pass", "assertion-failed") or "status" in row or "answers" in row:
+                answered.add(row["id"])
+                continue
+            head, status = None, None
+            if row.get("gap") == "prerequisite-failed":
+                head = next((name for name in cases.get(row["id"], {}).get("requires", []) if rows.get(name, {}).get("state") != "pass"), None)
+                status = rows.get(head, {}).get("status")
+            waiting[row["id"]] = (head or row.get("gap", row.get("state")), status)
+    chains = {}
+    for case, (head, status) in waiting.items():
+        if case not in answered and case not in waived:
+            chains.setdefault((head, status), []).append(case)
+    return [{"head": head, "status": status, "waiting": sorted(cases)} for (head, status), cases in sorted(chains.items(), key=lambda item: str(item[0]))]
+
+
 def named(route):
     """Whether the route names an object: in its path, or (said by `object`) in its body or query string."""
     return bool(PARAMETER.search(route["path"]) or route.get("object"))
@@ -168,12 +197,16 @@ def main(argv):
     try:
         routes = read_routes(argv[1])
         cases = list(ran_cases(argv[2]))
-        result = {**coverage(routes, cases), **questions(json.loads(Path(argv[3]).read_text()) if len(argv) == 4 else {}, {case[3] for case in cases})}
+        answers = json.loads(Path(argv[3]).read_text()) if len(argv) == 4 else {}
+        waived = answers.pop("blocked", {}) if isinstance(answers, dict) else {}
+        if not isinstance(waived, dict) or not all(isinstance(reason, str) and reason.strip() for reason in waived.values()):
+            raise ValueError
+        result = {**coverage(routes, cases), **questions(answers, {case[3] for case in cases}), "blocked": blocked(argv[2], waived)}
     except (OSError, ValueError, KeyError, TypeError):
         print(json.dumps({"status": "unreadable", "error": "routes.json is a nonempty list of {method, path} with optional who, object, why_not and one_identity; questions.json maps a question to {cases} or {why_not}; the folder holds dast.py runs"}))
         return 2
     print(json.dumps(result, indent=1))
-    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "never_worked", "unanswered", "unasked")) else 0
+    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "never_worked", "unanswered", "unasked", "blocked")) else 0
 
 
 if __name__ == "__main__":

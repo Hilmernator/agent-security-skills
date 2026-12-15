@@ -1268,6 +1268,11 @@ class DastTests(unittest.TestCase):
         result = coverage.coverage(routes, list(coverage.ran_cases(where)))
         self.assertEqual(result, {"routes": 6, "covered": 3, "excused": 1, "missing": ["DELETE /api/docs/{id}", "GET /api/admin"],
                                   "one_identity": ["GET /api/users/:user/notes"], "not_a_route": ["stray"], "never_worked": []})
+        # The case whose prerequisite failed is not lost: it waits under that prerequisite, with what the app answered there.
+        chains = coverage.blocked(where, {})
+        self.assertEqual([(chain["head"], chain["waiting"]) for chain in chains], [("stray", ["never-ran"])])
+        self.assertIsInstance(chains[0]["status"], int)
+        self.assertEqual(coverage.blocked(where, {"never-ran": "the admin page needs the metrics token, which no account has"}), [])
         # A case with a made-up id that is refused shows nothing: the route has to work once, for an object that exists.
         # An API that reads with a POST and an id in the body: the replay carries the method and the body, and the route says it names an object.
         reads = dast.expanded({"target": target, "cases": [
@@ -1307,6 +1312,21 @@ class DastTests(unittest.TestCase):
         (where / "questions.json").write_text(json.dumps(answers))
         done = subprocess.run([sys.executable, str(SCRIPT.with_name("coverage.py")), str(where / "routes.json"), str(where), str(where / "questions.json")], capture_output=True, text=True)
         self.assertEqual((done.returncode, json.loads(done.stdout)["unanswered"], json.loads(done.stdout)["unasked"]), (1, ["upload"], ["race"]))
+        self.assertEqual([chain["waiting"] for chain in json.loads(done.stdout)["blocked"]], [["never-ran"]])
+        (where / "questions.json").write_text(json.dumps({**answers, "blocked": {"never-ran": "the admin page needs a token no account has"}}))
+        done = subprocess.run([sys.executable, str(SCRIPT.with_name("coverage.py")), str(where / "routes.json"), str(where), str(where / "questions.json")], capture_output=True, text=True)
+        self.assertEqual(json.loads(done.stdout)["blocked"], [])
+        (where / "questions.json").write_text(json.dumps({**answers, "blocked": {"never-ran": " "}}))
+        self.assertEqual(subprocess.run([sys.executable, str(SCRIPT.with_name("coverage.py")), str(where / "routes.json"), str(where), str(where / "questions.json")],
+                                        capture_output=True).returncode, 2)
+        # A later run that gets the waiting case an answer closes its chain, and a run that is stopped again does not reopen it.
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run({"target": target, "cases": [plan["cases"][3], plan["cases"][4]]}, out=where)
+        self.assertEqual([chain["waiting"] for chain in coverage.blocked(where, {})], [["never-ran"]])
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run({"target": target, "cases": [{"id": "never-ran", "path": "/api/admin", "expect_status": [404]}]}, out=where)
+            dast.run({"target": target, "cases": [plan["cases"][3], plan["cases"][4]]}, out=where)
+        self.assertEqual(coverage.blocked(where, {}), [])
 
     def test_a_name_made_with_the_runs_tag_is_new_in_every_run(self):
         server, target = self.server()

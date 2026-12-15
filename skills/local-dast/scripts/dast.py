@@ -1170,9 +1170,15 @@ def main():
             left = {"of": result["routes"], **{name: len(result[name]) for name in ("missing", "one_identity", "never_worked", "not_a_route")}}
         except (OSError, ValueError, KeyError, TypeError) as error:  # the routes file is the agent's own, so its error may be shown
             left = f"unreadable ({type(error).__name__}: {str(error)[:160]}): a nonempty list of {{method, path}}; see coverage.py"
+    # The chains no run has got through yet, by the case that stopped them and what the app said: a 401 or a 422 that names a
+    # field is a request to mend and send again, not a control that held.
+    chains = []
+    if args.out:
+        import coverage as asked
+        chains = asked.blocked(args.out, {})[:12]
     shaped = [row["id"] for row in report["cases"] if row.get("secret_shaped")]
     print(json.dumps({"status": report["status"], "report": str(directory / "report.json"), "review": str(directory / "review.md"), "routes": left,
-                      **({"secret_shaped": shaped} if shaped else {})}))
+                      **({"blocked": chains} if chains else {}), **({"secret_shaped": shaped} if shaped else {})}))
     return {"no-candidates": 0, "candidates": 1, "incomplete": 2}[report["status"]]
 
 
