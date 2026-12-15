@@ -100,6 +100,8 @@ def acts(path):
     """True when a word of path (not a {name}) begins with a word like test, sync or deliver."""
     return any(TRIGGER.match(word) for word in re.split(r"[/_.-]+", re.sub(r"\{[^{}]*\}", "/", path.split("?")[0])))
 FETCHED = ["ami-id", "instance-id"]  # with SIGNS, the 20 a check may list
+# A write that ends the session or changes how it signs in: varied, it signs the run's identity out for every later case.
+ENDS = re.compile(r"log_?out|sign_?out|password|passwd|two_factor|2fa|/delete\b|/leave\b", re.I)
 KEPT = {"id", "path", "method", "headers", "headers_env", "json", "json_env", "form", "form_env", "multipart", "session", "requires", "timeout"}
 
 
@@ -113,7 +115,9 @@ def views(plan, report):
                 and not {"witness", "parallel", "session_token"} & case.keys() and (case["path"], case.get("session")) not in seen):
             seen.add((case["path"], case.get("session")))
             again = {key: item for key, item in case.items() if key in KEPT}
-            again.update({"id": f"seen-{len(out)}-{case['id']}"[:64].rstrip("-"), "expect_status": [row["status"]], "forbid_text": TRACES,
+            # judged on what it shows: a page that now redirects or refuses (the session a variant ended) is not a finding
+            again.update({"id": f"seen-{len(out)}-{case['id']}"[:64].rstrip("-"), "expect_status": sorted({row["status"], 301, 302, 303, 307, 308, 401, 403, 404}),
+                          "forbid_text": TRACES,
                           "requires": case.get("requires", []) + [case["id"]]})
             out.append(again)
     return out[:60]
@@ -132,7 +136,7 @@ def worked(out):
             case = cases.get(row["id"])
             if not case or row.get("state") != "pass" or not (200 <= row.get("status", 0) < 400 or row.get("status") in (401, 403)):
                 continue
-            if {"witness", "parallel"} & case.keys() or case.get("method", "GET") == "DELETE":
+            if {"witness", "parallel"} & case.keys() or case.get("method", "GET") == "DELETE" or (case.get("method", "GET") != "GET" and ENDS.search(case["path"])):
                 continue
             # a refusal is asked again once per request, whoever was refused: the router's view of a path is the same for all
             shape = (row["status"] in (401, 403), case.get("method", "GET"), re.sub(r"/[0-9]+(?=/|$)|\{[a-z][a-z0-9_]*\}", "/x", case["path"].split("?")[0]),
