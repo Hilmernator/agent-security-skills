@@ -1358,6 +1358,14 @@ class DastTests(unittest.TestCase):
         # read, the script names a route the list lacks; a path under a first segment the list never uses is not asked about
         self.assertEqual(coverage.unlisted(routes, where), ["ANY /api/teams/${id}/members"])
 
+    def test_a_route_of_any_method_and_a_route_listed_twice_are_covered_by_the_case_that_fits_them(self):
+        routes = [{"method": "ANY", "path": "/reports.php"}, {"method": "GET", "path": "/items/{id}"}, {"method": "GET", "path": "/items/:item"},
+                  {"method": "ANY", "path": "/items/new"}]
+        cases = [("POST", "/reports.php", "owner", "a", True), ("GET", "/items/7", "owner", "b", True), ("GET", "/items/7", "peer", "c", False),
+                 ("GET", "/items/new", "owner", "d", True)]
+        result = coverage.coverage(routes, cases)
+        self.assertEqual((result["covered"], result["missing"], result["one_identity"]), (4, [], []))
+
     def test_coverage_names_the_routes_no_case_ran_against_and_the_objects_only_one_identity_asked_for(self):
         server, target = self.server()
         where = Path(tempfile.mkdtemp())

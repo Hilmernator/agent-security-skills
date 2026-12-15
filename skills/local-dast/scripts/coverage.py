@@ -15,7 +15,7 @@ A route whose path carries a query (`?action=save`) fits only the cases that sen
 in a form body: a page that does several things by one parameter is that many routes.
 
 The out folder is the one given to `dast.py --out`; every run directory in it counts. A case counts for a route when it
-ran (it got an answer) and its method and path fit the route. Prints one JSON object:
+ran (it got an answer) and its method and path fit the route; a route whose method is ANY fits every method. Prints one JSON object:
 
   missing         routes with no case that ran and no `why_not`
   one_identity    routes that name an object ({...}, :name or <name> in the path, or `"object": true` for an id that
@@ -242,7 +242,7 @@ def unlisted(routes, out):
     found = set()
     for method, path in announced(out):
         sent = re.sub(r"\$\{[^}]*\}|\{[^}/]*\}", "x", path.rstrip("/") or "/")
-        if sent.strip("/").split("/")[0] in firsts and not any((method in (None, verb)) and regex.fullmatch(sent) for verb, regex in shaped):
+        if sent.strip("/").split("/")[0] in firsts and not any((method in (None, verb) or verb in ("ANY", "*")) and regex.fullmatch(sent) for verb, regex in shaped):
             found.add(f"{method or 'ANY'} {path}")
     return sorted(found) + [f"SCRIPT {path}" for path in unread_scripts(out)]
 
@@ -258,12 +258,14 @@ def coverage(routes, cases):
     for method, sent, who, label, worked in cases:
         path, sent_query = sent.split("?")[0], dict(parse_qsl(sent.partition("?")[2], keep_blank_values=True))
         fits = [(literal, index) for index, (route, regex, query, literal) in enumerate(shaped)
-                if route["method"].upper() == method and regex.fullmatch(path) and all(sent_query.get(name) == value for name, value in query.items())]
-        if fits:
-            seen[max(fits)[1]].add(who)
-            if worked:
-                works.add(max(fits)[1])
-        else:
+                if route["method"].upper() in (method, "ANY", "*") and regex.fullmatch(path) and all(sent_query.get(name) == value for name, value in query.items())]
+        best = max(fits)[0] if fits else None
+        for literal, index in fits:  # every route that fits as well as the best: a path listed twice, or once as ANY
+            if literal == best:
+                seen[index].add(who)
+                if worked:
+                    works.add(index)
+        if not fits:
             stray.add(label)
     name = lambda route: f"{route['method'].upper()} {route['path']}"
     missing = [name(route) for index, route in enumerate(routes) if not seen[index] and not route.get("why_not")]

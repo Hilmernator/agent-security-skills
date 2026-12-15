@@ -4,6 +4,8 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: `coverage.py` counts a case for a route whose method is `ANY`, and for every route that fits it equally well (a path listed twice), so such routes no longer stay missing after they were asked.
+- local-dast: the browser probe puts a cookie identity into the browser's own cookie jar instead of a fixed header; on a real app the fixed header lost the session from the first page on, so every signed-in page was read as a visitor.
 - local-dast: the runner sends `HEAD` and `OPTIONS` as reads without `--allow-writes`, so the `Allow` of a path can be asked as step 3 says; before, a plan with either was refused.
 - local-dast: a route list handed over in place of the source (method and path per line) is taken as the start of `routes.json`, with everything else about each route learned from the instance.
 - local-dast: `mutate.py` and `coverage.py` read every run under the folder they are given, at any depth, so runs kept in folders of their own (one for injection plans, one per identity) are varied, triaged and counted too; before, only runs one level down were. `--triage` sets aside a marker the original answer held as well (a page that always names `java.lang.`), and the scheme kind's link no longer carries the arithmetic marker its echo was taken for.
