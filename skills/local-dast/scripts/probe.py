@@ -339,22 +339,22 @@ def jwt(origin, private, who, seconds, writes, path, method):
     return "complete", found, {"control": control, "anonymous": anonymous, "alg": header.get("alg"), "variants": rows}
 
 
-def discover(origin, private, who, seconds, writes):
+def discover(origin, private, who, seconds, writes, base="/"):
     raw = private / "ffuf.json"
-    argv = [tool("ffuf"), "-u", origin + "/FUZZ", "-w", str(PATHS), "-ac", "-mc", "all", "-fc", "404", "-rate", "50", "-t", "5",
+    argv = [tool("ffuf"), "-u", origin + base + "FUZZ", "-w", str(PATHS), "-ac", "-mc", "all", "-fc", "404", "-rate", "50", "-t", "5",
             "-timeout", "5", "-maxtime", str(seconds), "-of", "json", "-o", str(raw), "-s", "-noninteractive"]
     for _, header, value in who[:1]:
         argv += ["-H", f"{header}: {value}"]
     status = call(argv, private, seconds)
     results = json.loads(raw.read_text()).get("results", []) if raw.exists() else []
-    found = sorted({("/" + row["input"]["FUZZ"], row["status"], row["length"]) for row in results})
+    found = sorted({(base + row["input"]["FUZZ"], row["status"], row["length"]) for row in results})
     return status, [{"path": path, "status": code, "length": length} for path, code, length in found]
 
 
-def nuclei(origin, private, who, seconds, writes, tags=None):
+def nuclei(origin, private, who, seconds, writes, tags=None, base="/"):
     raw = private / "nuclei.jsonl"
     # No out-of-band service, no update check, http templates only; a template that floods is left out.
-    argv = [tool("nuclei"), "-u", origin, "-pt", "http", "-ni", "-duc", "-etags", "dos", "-rl", "100", "-c", "20", "-timeout", "5",
+    argv = [tool("nuclei"), "-u", origin + base.rstrip("/"), "-pt", "http", "-ni", "-duc", "-etags", "dos", "-rl", "100", "-c", "20", "-timeout", "5",
             "-retries", "0", "-jsonl", "-o", str(raw), "-silent", "-nc", "-omit-raw"]
     if tags:
         argv += ["-tags", tags]
@@ -447,7 +447,7 @@ def main():
     parser.add_argument("--allow-writes", action="store_true", help="schema: send every method, not only GET")
     parser.add_argument("--seconds", type=int, help="time budget, 30 to 900 (default 300; nuclei 900)")
     parser.add_argument("--tags", help="nuclei: only templates with these tags")
-    parser.add_argument("--path", action="append", help="sql, xss, jwt: the request's path and query; browser: a page (repeatable)")
+    parser.add_argument("--path", action="append", help="sql, xss, jwt: the request's path and query; browser: a page (repeatable); discover, nuclei: the folder the app is served under")
     parser.add_argument("--method", default="GET", help="sql, xss, jwt: the request's method (default GET)")
     parser.add_argument("--data", help="sql, xss: the request's body, one line (form or JSON)")
     parser.add_argument("--view", help="xss: the page where a stored value shows; asks for stored XSS")
@@ -473,6 +473,14 @@ def main():
             request_path(one, args.data, args.method)
             if args.method != "GET" and not args.allow_writes and args.command != "jwt":
                 raise ValueError(f"{args.command} on a {args.method} sends it hundreds of times: give --allow-writes")
+        base = "/"
+        if args.command in ("discover", "nuclei") and args.path:
+            # the folder the app is served under (/app/): the paths are asked below it as well as at the root's place
+            if len(args.path) != 1 or not re.fullmatch(r"/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]*", args.path[0]) or "/../" in args.path[0] + "/":
+                raise ValueError(f"{args.command} takes at most one --path: the folder the app is served under, such as /app/")
+            base = args.path[0].rstrip("/") + "/"
+        elif args.path and args.command in ("discover", "nuclei", "schema"):
+            raise ValueError(f"{args.command} takes no --path")
         if args.command == "browser":
             if not args.path or len(args.path) > 50:
                 raise ValueError("browser takes 1 to 50 --path")
@@ -512,9 +520,9 @@ def main():
         elif args.command == "jwt":
             status, found, extra = jwt(origin, private, who, args.seconds, args.allow_writes, one, args.method)
         elif args.command == "nuclei":
-            (status, found), extra = nuclei(origin, private, who, args.seconds, args.allow_writes, args.tags), {}
+            (status, found), extra = nuclei(origin, private, who, args.seconds, args.allow_writes, args.tags, base), {}
         else:
-            (status, found), extra = discover(origin, private, who, args.seconds, args.allow_writes), {}
+            (status, found), extra = discover(origin, private, who, args.seconds, args.allow_writes, base), {}
     except ValueError as error:
         print(f"probe: {error}", file=sys.stderr)
         return 2

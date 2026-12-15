@@ -44,6 +44,8 @@ class Exposed(BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != "Bearer dast-secret-value":
                 return self.answer(401, b"sign in")
             return self.answer(200, json.dumps(SPEC).encode(), "application/json")
+        if self.path == "/app/.env":  # an app served under a folder of its own
+            return self.answer(200, b"APP_KEY=synthetic-not-a-secret\n")
         if self.path == "/.git/config":
             return self.answer(200, b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://example.invalid/x.git\n")
         if self.path == "/backup.zip":
@@ -198,6 +200,11 @@ class ProbeTest(unittest.TestCase):
         code, summary = probe("discover", self.origin, "--out", self.out, "--seconds", "30")
         self.assertEqual(code, 0)
         self.assertEqual({row["path"] for row in summary["found"]}, {"/.git/config", "/backup.zip", "/openapi.json"})
+        code, summary = probe("discover", self.origin, "--out", self.out, "--seconds", "30", "--path", "/app")
+        self.assertEqual(code, 0)
+        self.assertIn("/app/.env", {row["path"] for row in summary["found"]})
+        for wrong in (["--path", "/a/../b/"], ["--path", "/a/", "--path", "/b/"]):
+            self.assertEqual(probe("discover", self.origin, "--out", self.out, *wrong)[0], 2)
 
     @unittest.skipUnless(shutil.which("nuclei") and Path.home().joinpath("nuclei-templates").is_dir(), "nuclei or its templates not installed")
     def test_nuclei_names_the_exposed_git_config(self):
