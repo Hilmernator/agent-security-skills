@@ -156,6 +156,17 @@ class Ledger(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.dast(bad)
 
+    def test_a_failed_case_is_dismissed_only_by_a_case_that_shows_it_harmless(self):
+        # A run called a visitor's accepted upload "400 refusal: no CSRF token" on an assumption; the flaw was real.
+        for basis in ("assumed", "code"):
+            with self.assertRaises(SystemExit):
+                self.dast([{"id": "peer-cannot-read", "disposition": "false-positive", "basis": basis, "note": "My test was wrong."}])
+        self.assertIn("peer-cannot-read", self.dast([{"id": "peer-cannot-read", "disposition": "needs-review", "basis": "assumed",
+                                                      "note": "Refused with 400; not asked again with the form token."}]))
+        self.dast([{"id": "peer-cannot-read", "disposition": "false-positive", "basis": "test",
+                    "note": "Sent again with the form token, the peer is refused."}])
+        self.assertEqual([(r["status"], r["basis"]) for r in self.rows() if r["rule"] == "case:peer-cannot-read"], [("false-positive", "test")])
+
     def test_confirmed_needs_a_test_basis_and_a_reproduction_that_failed_the_same_case(self):
         # The ledger used to accept `confirmed` with basis `assumed`, and with no second run at all.
         confirmed = {"id": "peer-cannot-read", "disposition": "confirmed", "basis": "test", "note": "The peer read the owner's document.",

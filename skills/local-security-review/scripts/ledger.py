@@ -171,6 +171,10 @@ def dast_items(doc, assessments, repo=None, report=None):
             sys.exit(f"{a['id']}: needs a disposition in {STATUSES}, a basis in {BASES[:3]} and a note")
         if a["disposition"] == "confirmed":
             reproduction_problem(a, doc, report)
+        if a["disposition"] == "false-positive" and items[a["id"]]["key"][0] == "case" and a["basis"] != "test":
+            # "My test was wrong" needs the evidence a finding needs: another case that shows the failure harmless.
+            sys.exit(f"{a['id']}: a failed case is false-positive only with basis test (a case that shows it harmless, such as the "
+                     "same request done right and refused); with less evidence use needs-review")
         items[a["id"]].update(status=a["disposition"], basis=a["basis"], note=a["note"])
         if "finding" in a or "path" in a:
             label, where = a.get("finding"), a.get("path", "")
