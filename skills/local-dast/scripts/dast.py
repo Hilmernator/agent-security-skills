@@ -39,7 +39,7 @@ ACTIVE_RULES = {6: "path traversal", 20019: "external redirect", 40003: "CRLF in
                 90020: "command injection", 90021: "XPath injection", 90023: "XML external entity", 90035: "template injection",
                 90036: "template injection (blind)", 90037: "command injection (timing)"}
 SCAN_CASES, SCAN_MINUTES = 10, 5  # cases one plan may mark for the active scan, and how long the scan of all of them may take
-MAX_CASES, MAX_BODY, MAX_SENT = 50, 1024 * 1024, 64 * 1024
+MAX_CASES, MAX_BODY, MAX_SENT = 50, 8 * 1024 * 1024, 64 * 1024  # a single-page app's script bundle is often several MiB
 LOCAL_CASES = 100  # a disposable instance on loopback takes twice the requests, and twice the time, of a deployed one
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 READS = ("GET", "HEAD", "OPTIONS")  # methods that send no body and change nothing
@@ -1012,7 +1012,7 @@ def analyze(archive, java, private, case_plan, scan=()):
         if code != 0:
             raise ValueError("ZAP did not complete successfully; private log retained")
         raw_path = private / "zap-raw.json"
-        if not raw_path.is_file() or raw_path.stat().st_size > 20 * MAX_BODY:
+        if not raw_path.is_file() or raw_path.stat().st_size > 20 * 1024 * 1024:
             raise ValueError("ZAP report is missing or exceeds limit")
         findings = project_alerts(json.loads(raw_path.read_text()), case_plan)
         # ponytail: ZAP does not say that it stopped at its time limit; the clock does. Read its own log if the two disagree.

@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: the runner keeps answers up to 8 MiB (was 1 MiB), so the script bundles of a single-page app and a metrics page can be read and searched for the API paths they name.
 - local-dast: `coverage.py` counts a case for a route whose method is `ANY`, and for every route that fits it equally well (a path listed twice), so such routes no longer stay missing after they were asked.
 - local-dast: the browser probe puts a cookie identity into the browser's own cookie jar instead of a fixed header; on a real app the fixed header lost the session from the first page on, so every signed-in page was read as a visitor.
 - local-dast: the runner sends `HEAD` and `OPTIONS` as reads without `--allow-writes`, so the `Allow` of a path can be asked as step 3 says; before, a plan with either was refused.

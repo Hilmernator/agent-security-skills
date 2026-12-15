@@ -231,7 +231,7 @@ def announced(out):
                     if method.lower() in METHODS:
                         yield method.upper(), (base.rstrip("/") + "/" + path.lstrip("/")) if base.startswith("/") else path
         elif document is None:
-            for path in LITERAL.findall(text[:5_000_000]):
+            for path in LITERAL.findall(text[:9_000_000]):
                 yield None, path
 
 
