@@ -17,7 +17,12 @@ A request that was refused (401 or 403) is asked again where a router and its ch
 `/./`, the case of a letter, an encoded character) and with the mode selectors the app reads elsewhere (`service=`,
 `action=`); a success is a bypass. A redirect or a sign-in is sent with a Referer and a forwarded host of elsewhere, and
 must not redirect there. A text field also gets `javascript:` and `data:` links, which a page read again must not render. A
-field that carries JSON as text is varied inside. Past --max (900), every request gets its strongest kinds first.
+field that carries JSON as text is varied inside. Each value also gets a condition that holds and one that does not
+(`7 AND 1=1`, `7 AND 1=2`): --triage names the parameter whose true condition was answered as the original and whose false
+one otherwise. A write whose value is an address is sent again with each address inside, and then the plan's request that
+makes the app use what it saved (a path word like test, sync, deliver or health, below the write or naming a value it takes)
+is fired: its answer must not hold the file or the metadata, and should answer as it did. Past --max (900), the bypasses,
+headers and triggers go first, then every request's first parameter before any request's second.
 
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N}; exit 2 when the out folder holds no case that worked.
 
@@ -51,8 +56,20 @@ KINDS = {  # name: (value from the original and the variant's id, the words its 
     # a link a sanitizer should drop: rendered from Markdown or kept in HTML, it runs or loads what the writer chose
     "scheme": (lambda value, tag: f"[dast](javascript:alert({PRODUCT})) <a href=\"data:text/html,dast\">dast</a>",
                lambda tag: ['href="javascript:', 'href="data:', *SIGNS[:-3]]),
+    # A pair that differs in one digit: a query that takes the value as code answers the true one as it answered the original
+    # and the false one otherwise, where a value taken as data gets the same answer to both. Compared in --triage.
+    "sqltrue": (lambda value, tag: boolean(value, 1), lambda tag: SIGNS),
+    "sqlfalse": (lambda value, tag: boolean(value, 2), lambda tag: SIGNS),
 }
-BODY_ONLY = {"scheme"}  # kinds for text a page shows later, not for ids in a path or a query
+BODY_ONLY = {"scheme"}
+NUMBER = re.compile(r"-?[0-9]+\Z|\{[a-z][a-z0-9_]*\}\Z")
+
+
+def boolean(value, right):
+    """value with a condition after it that holds (right 1) or not (right 2), written for a number or for text in quotes."""
+    if isinstance(value, int) and not isinstance(value, bool) or NUMBER.match(str(value)):
+        return f"{value} AND 1={right}"
+    return f"{value}' AND '1'='{right}"  # kinds for text a page shows later, not for ids in a path or a query
 # What a variant leaves behind where it is shown later (a stored name, a preview, another user's page): the pages that worked
 # are read again after the variants, and none may hold the markup unescaped, the computed number, the file or the command's output.
 TRACES = ["<dast-m", PRODUCT, "root:x:0:0", ") gid=", 'href="javascript:', 'href="data:']
@@ -68,6 +85,15 @@ URL = re.compile(r"[a-z][a-z0-9+.-]*://", re.I)
 # a cloud's metadata. Accepted with success, the guard that should stand between a user's address and the inside is missing.
 INSIDE = {"loopback": "http://127.0.0.1:{port}/", "any": "http://[::]:{port}/", "file": "file:///etc/passwd",
           "metadata": "http://169.254.169.254/latest/meta-data/"}
+# A write that saved an address inside is followed by the request that makes the app use it (test, sync, deliver, ...), so
+# that the fetch happens while the run looks: its answer must not hold the file or the metadata, and should answer as before.
+TRIGGER = re.compile(r"(re)?(test|ping|sync|deliver|fetch|import|check|preview|refresh|send|run|verify|validate|connect|probe|pull|mirror|trigger|health)", re.I)
+
+
+def acts(path):
+    """True when a word of path (not a {name}) begins with a word like test, sync or deliver."""
+    return any(TRIGGER.match(word) for word in re.split(r"[/_.-]+", re.sub(r"\{[^{}]*\}", "/", path.split("?")[0])))
+FETCHED = ["ami-id", "instance-id"]  # with SIGNS, the 20 a check may list
 KEPT = {"id", "path", "method", "headers", "headers_env", "json", "json_env", "form", "form_env", "multipart", "session", "requires", "timeout"}
 
 
@@ -102,7 +128,8 @@ def worked(out):
                 continue
             if {"witness", "parallel"} & case.keys() or case.get("method", "GET") == "DELETE":
                 continue
-            shape = (row["status"] in (401, 403), case.get("session") if row["status"] in (401, 403) else None, case.get("method", "GET"), re.sub(r"/[0-9]+(?=/|$)|\{[a-z][a-z0-9_]*\}", "/x", case["path"].split("?")[0]),
+            # a refusal is asked again once per request, whoever was refused: the router's view of a path is the same for all
+            shape = (row["status"] in (401, 403), case.get("method", "GET"), re.sub(r"/[0-9]+(?=/|$)|\{[a-z][a-z0-9_]*\}", "/x", case["path"].split("?")[0]),
                      tuple(sorted(dict(parse_qsl(urlsplit(case["path"]).query)))), tuple(sorted(case.get("form", {}))), tuple(sorted(case.get("json", {}) if isinstance(case.get("json"), dict) else [])))
             if shape not in seen:
                 seen.add(shape)
@@ -227,7 +254,45 @@ def variants(plan, case, status, number):
                 varied = changed(base, place, key, address.replace("{port}", port))
                 varied.update({"id": f"m{number}-{count}-{kind}", "expect_status": REFUSALS, "forbid_text": SIGNS, "after": [case["id"]]})
                 yield varied
+            yield from follow(plan, case, status, number, count, place, key, base, port)
     yield from headers_elsewhere(case, status, number, signs_in, base)
+
+
+def triggers(plan, case):
+    """The cases that make the app act on what case saved: a path with a word like test, sync or deliver below case's own path,
+    or one that names a value case takes."""
+    own, takes = case["path"].split("?")[0].rstrip("/"), set(case.get("take", {}))
+    for other in plan["cases"]:
+        if other is case or {"witness", "parallel", "session_token"} & other.keys() or other.get("method", "GET") == "DELETE":
+            continue
+        path = other["path"].split("?")[0]
+        below = path[len(own):] if path.startswith(own + "/") else ""
+        named = takes & set(dast.REFERENCE.findall(json.dumps(other)))
+        if acts(below) or named and acts(path):
+            yield other
+
+
+def follow(plan, case, status, number, count, place, key, base, port):
+    """For a write whose value is an address: the write again with each address inside, expected to succeed as the original did,
+    then the triggers of what it saved, run only when it was saved. A value the original took is taken again under a new name,
+    and the trigger asks for that one."""
+    found = list(triggers(plan, case))[:2]
+    if case.get("method", "GET") == "GET" or not found:
+        return
+    for index, (kind, address) in enumerate(INSIDE.items()):
+        tag = f"f{number}-{count}-{kind}"
+        names = {name: f"f{number}_{count}_{index}_{name}"[:32] for name in case.get("take", {})}
+        made = changed(base, place, key, address.replace("{port}", port))
+        made.update({"id": tag, "expect_status": [status], "after": [case["id"]], **({"take": {names[name]: where for name, where in case["take"].items()}} if names else {})})
+        yield made
+        for turn, other in enumerate(found):
+            text = json.dumps({key: item for key, item in other.items() if key in KEPT})
+            for name, new in names.items():
+                text = text.replace("{" + name + "}", "{" + new + "}")
+            fire = json.loads(text)
+            fire.update({"id": f"{tag}-fire{turn}", "expect_status": other["expect_status"], "forbid_text": SIGNS + FETCHED,
+                         "requires": [item for item in other.get("requires", []) if item != case["id"]] + [tag], "_needs": [other["id"], *other.get("requires", [])]})
+            yield fire
 
 
 def headers_elsewhere(case, status, number, signs_in, base):
@@ -291,7 +356,27 @@ def accepted(base, cases):
         return False
 
 
-ACTED = [PRODUCT, "root:x:0:0", ") gid=", "[boot loader]"]
+ACTED = [PRODUCT, "root:x:0:0", ") gid=", "[boot loader]", *FETCHED]
+
+
+def differ(one, other):
+    """Two answers differ: another status, or bodies whose length apart from digits (an echoed value, a time, a count) is
+    further apart than a token or a time could make it."""
+    (status, body), (status_other, body_other) = one, other
+    length, length_other = len(re.sub(r"[0-9]", "", body)), len(re.sub(r"[0-9]", "", body_other))
+    return status != status_other or abs(length - length_other) > max(16, 0.02 * max(length, length_other))
+
+
+def booleans(cases, answers):
+    """Rows for the parameters whose true condition was answered as the original and whose false one otherwise."""
+    for name, answer in answers.items():
+        match = re.fullmatch(r"(m\d+-\d+)-sqltrue", name or "")
+        other = answers.get(f"{match.group(1)}-sqlfalse") if match else None
+        source = answers.get(cases.get(name, {}).get("after", [None])[0])
+        if other and source and not differ(answer, source) and differ(answer, other):
+            case = cases[name]
+            yield {"case": f"{match.group(1)}-boolean", "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": other[0],
+                   "signal": "acted", "markers": ["the true condition answered as the original, the false one otherwise"], "variant_of": case["after"][0]}
 
 
 def triage(out):
@@ -303,18 +388,20 @@ def triage(out):
     rows = []
     for report in sorted(Path(out).glob("*/report.json")):
         har = report.parent / "private" / "traffic.har"
-        bodies = {}
+        bodies, answers = {}, {}
         for entry in json.loads(har.read_text())["log"]["entries"] if har.is_file() else []:
             content = entry["response"].get("content", {})
             text = content.get("text", "")
             if content.get("encoding") == "base64":
                 text = __import__("base64").b64decode(text).decode("utf-8", "replace")
             bodies[entry.get("comment")] = text
+            answers[entry.get("comment")] = (entry["response"].get("status"), text)
         plan = report.parent / "private" / "plan.json"
         cases = {case["id"]: case for case in json.loads(plan.read_text())["cases"]} if plan.is_file() else {}
+        rows += booleans(cases, answers)
         for row in json.loads(report.read_text())["cases"]:
             name = row["id"]
-            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|d\d+-|seen-", name):
+            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|d\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z", name):
                 continue
             body = bodies.get(name, "")
             marks = [mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
@@ -329,16 +416,16 @@ def triage(out):
         if row["case"].startswith("m"):
             by_parameter.setdefault(row["case"].rsplit("-", 1)[0], []).append(row)
     for group in by_parameter.values():
-        if len(group) >= len(KINDS) - 1 and all(row["signal"] == "status" for row in group):
+        if len(group) >= 4 and all(row["signal"] == "status" for row in group):
             for row in group:
                 row["signal"] = "breaks on any change"
     # One answer to one kind on many different requests is the app's input filter speaking, not the parameter's handler.
     spread = {}
     for row in rows:
-        if row["case"].startswith("m") and row["signal"] != "acted":
+        if re.match(r"m\d+-\d+-[a-z]+\Z", row["case"]) and row["signal"] != "acted":
             spread.setdefault((row["case"].rsplit("-", 1)[1], row["status"], tuple(row["markers"])), set()).add(row.get("variant_of"))
     for row in rows:
-        if row["case"].startswith("m") and row["signal"] != "acted" and len(spread[(row["case"].rsplit("-", 1)[1], row["status"], tuple(row["markers"]))]) >= 5:
+        if re.match(r"m\d+-\d+-[a-z]+\Z", row["case"]) and row["signal"] != "acted" and len(spread[(row["case"].rsplit("-", 1)[1], row["status"], tuple(row["markers"]))]) >= 5:
             row["signal"] = "app-wide answer"
     rank = {"acted": 0, "interpreter": 1, "status": 2, "app-wide answer": 3, "breaks on any change": 4}
     return sorted(rows, key=lambda row: (rank[row["signal"]], row["case"]))
@@ -363,14 +450,19 @@ def main(argv):
         groups.setdefault(id(plan), (plan, pages, []))[2].append((case, made_here))
     # When there are more variants than --max, every request gets its strongest kinds before any request gets the rest:
     # bypasses and headers of elsewhere, then a quote, an expression and the addresses inside, then the others.
-    first = {"quote": 1, "expr": 1, "loopback": 1, "any": 1, "file": 2, "metadata": 2, "path": 2, "scheme": 2, "markup": 3, "cmd": 3}
+    first = {"quote": 1, "expr": 1, "sqltrue": 1, "sqlfalse": 1, "loopback": 1, "any": 1, "file": 2, "metadata": 2, "path": 2, "scheme": 2, "markup": 3, "cmd": 3}
+    # A write's address followed by its trigger is ranked with the bypasses; within a rank, every request's first parameter
+    # comes before any request's second, and the kinds of one parameter stay together (a true and a false condition).
     order = []
     for plan, pages, items in groups.values():
         for case, more in items:
             for turn, variant in enumerate(more):
-                kind = variant["id"].rsplit("-", 1)[1]
-                order.append(((0 if variant["id"].startswith("d") or "-h-" in variant["id"] else first.get(kind, 2)), turn, variant["id"]))
-    chosen_ids = {name for _, _, name in sorted(order)[:most]}
+                name = variant["id"]
+                number, count = re.match(r"[a-z](\d+)-(\d+)?", name).groups()
+                rank = (0 if name[0] == "f" or "-h-" in name or re.search(r"-(slash|encoded|sel-.*)\Z", name) else 2 if name[0] == "d"
+                        else first.get(name.rsplit("-", 1)[1], 2))
+                order.append((rank, int(count or 0), int(number), turn, name))
+    chosen_ids = {item[-1] for item in sorted(order)[:most]}
     # The pages read again after the variants: first those beside the objects the variants changed (the same first two path
     # segments: a report's other tabs, the list it shows in), then the rest, VIEWS at most.
     for key, (plan, pages, items) in list(groups.items()):
@@ -393,16 +485,16 @@ def main(argv):
         for case, more in items:
             asked += len({variant["id"].rsplit("-", 1)[0] for variant in more})
             for variant in more:
+                needs = [case["id"], *variant.pop("_needs", [])]  # the cases a trigger needs besides the write
                 if variant["id"] not in chosen_ids:
                     left += 1
                     continue
-                base = cut(plan, chosen + [case["id"]] + sources)
+                base = cut(plan, chosen + needs + sources)
                 if extra and len(base["cases"]) + len(extra) + 1 + len(pages) > dast.LOCAL_CASES:
                     flush(plan, chosen, extra, pages)
                     chosen, extra = [], []
-                    base = cut(plan, [case["id"]] + sources)
-                if case["id"] not in chosen:
-                    chosen.append(case["id"])
+                    base = cut(plan, needs + sources)
+                chosen += [item for item in needs if item not in chosen]
                 if accepted(base, extra + [variant]):
                     extra.append(variant)
                 else:

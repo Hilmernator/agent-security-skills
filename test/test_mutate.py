@@ -64,7 +64,8 @@ class Shop(BaseHTTPRequestHandler):
 
 class Gate(Shop):
     """An admin page whose check compares the exact path, a redirect back to the Referer, posts whose Markdown links are kept as
-    written, and a search whose filter is JSON in the query and breaks on a quote."""
+    written, a search whose filter is JSON in the query and breaks on a quote, an item read whose id is put into a query as
+    code, and hooks whose test fetches the saved address (a file is read; nothing leaves the machine)."""
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -82,6 +83,12 @@ class Gate(Shop):
             except (ValueError, AttributeError):
                 return self.answer(400, "bad filter")
             return self.answer(500, "SQL syntax error near " + html.escape(name)) if "'" in name else self.answer(200, "found")
+        if url.path == "/item" and signed_in:
+            found = re.fullmatch(r"(\d+)(?: AND 1=(\d))?", parse_qs(url.query).get("id", [""])[0])
+            if not found:
+                return self.answer(400, "bad id")
+            rows = ["<tr><td>a lamp with a long description of its shade</td></tr>"] if found.group(2) in (None, "1") else []
+            return self.answer(200, "<table>" + "".join(rows) + "</table>")
         return super().do_GET()
 
     def do_POST(self):
@@ -92,13 +99,23 @@ class Gate(Shop):
                 return self.answer(400, "not JSON")
             self.server.notes.append(sent.get("body", ""))
             return self.answer(201, "posted")
+        if self.path == "/hooks2" and "sid=bob" in self.headers.get("Cookie", ""):
+            sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            self.server.hooks.append(sent["url"])
+            return self.answer(201, json.dumps({"id": len(self.server.hooks)}))
+        test = re.fullmatch(r"/hooks2/(\d+)/test", self.path)
+        if test and "sid=bob" in self.headers.get("Cookie", ""):
+            address = self.server.hooks[int(test.group(1)) - 1]
+            if address.startswith("file://"):
+                return self.answer(200, "root:x:0:0:root:/root:/bin/sh")  # what the fetch would have read
+            return self.answer(200, "delivered") if address.startswith("http://127.") or address.startswith("http://[") else self.answer(502, "unreachable")
         return super().do_POST()
 
 
 class MutateTests(unittest.TestCase):
     def setUp(self, handler=Shop):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        server.notes = []
+        server.notes, server.hooks = [], []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join()))
@@ -123,9 +140,9 @@ class MutateTests(unittest.TestCase):
         self.assertEqual((told["parameters"], told["left_out"]), (6, 0))  # the query, the id in the path, the sign-in's user and headers, the address, the refused read
         cases = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"]]
         varied = [case for case in cases if case["id"].startswith("m")]
-        # the sign-in's user: five kinds, a scheme and two headers of elsewhere; the query: five; the id in the path: four (no
-        # markup); the address: five, a scheme and four addresses inside
-        self.assertEqual(len(varied), 8 + 5 + 4 + 10)
+        # the sign-in's user: seven kinds, a scheme and two headers of elsewhere; the query: seven; the id in the path: six (no
+        # markup); the address: seven, a scheme and four addresses inside
+        self.assertEqual(len(varied), 10 + 7 + 6 + 12)
         # The refused read is asked again where a router and its check can disagree, and none of those got through here.
         self.assertTrue([case for case in cases if case["id"].startswith("d") and case["path"] == "/items/7/"])
         # A sign-in is varied in a session of its own, so the identity the other variants use stays signed in.
@@ -137,13 +154,14 @@ class MutateTests(unittest.TestCase):
             reports += report["cases"]
         failed = {row["id"].rsplit("-", 1)[1] for row in reports if row["id"].startswith("m") and row["state"] == "assertion-failed"
                   and any(case["id"] == row["id"] and case["path"].startswith("/search") for case in varied)}
-        self.assertEqual(failed, {"quote", "markup"})  # the SQL error and the markup written back; the arithmetic and the path were not acted on
+        # the SQL error (a quote, and the two conditions in quotes) and the markup written back; the arithmetic and the path were not acted on
+        self.assertEqual(failed, {"quote", "sqltrue", "sqlfalse", "markup"})
         inside = {row["id"].rsplit("-", 1)[1] for row in reports if row["state"] == "assertion-failed"
                   and any(case["id"] == row["id"] and case["path"] == "/hooks" for case in varied)}
         self.assertEqual(inside, {"loopback", "any", "file", "metadata"})  # the hook takes any address; the other kinds only had to not break it
         # The triage puts what the app acted on first, and names only the markers it sent.
         ranked = {(row["case"].rsplit("-", 1)[1], row["signal"]) for row in mutate.triage(self.out / "mutated") if row["path"].startswith("/search")}
-        self.assertEqual(ranked, {("markup", "acted"), ("quote", "interpreter")})
+        self.assertEqual(ranked, {("markup", "acted"), ("quote", "interpreter"), ("sqltrue", "interpreter"), ("sqlfalse", "interpreter")})
         signals = [row["signal"] for row in mutate.triage(self.out / "mutated")]
         self.assertEqual(signals, sorted(signals, key=["acted", "interpreter", "status", "app-wide answer", "breaks on any change"].index))
         self.assertFalse([row for row in reports if row["id"].startswith("d") and row["state"] != "pass"])
@@ -179,7 +197,11 @@ class MutateTests(unittest.TestCase):
             {"id": "post", "method": "POST", "path": "/posts", "session": "bob", "requires": ["sign-in"], "json": {"body": "hello"}, "expect_status": [201]},
             {"id": "posts", "path": "/posts", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
             {"id": "find", "path": '/find?filter={"name":"lamp"}'.replace('"', "%22").replace("{", "%7B").replace("}", "%7D"), "session": "bob",
-             "requires": ["sign-in"], "expect_status": [200]}]}
+             "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "item", "path": "/item?id=7", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "hook", "method": "POST", "path": "/hooks2", "session": "bob", "requires": ["sign-in"], "json": {"url": "https://example.test/in"},
+             "take": {"hook_id": ["id"]}, "expect_status": [201]},
+            {"id": "hook-test", "method": "POST", "path": "/hooks2/{hook_id}/test", "session": "bob", "requires": ["hook"], "expect_status": [502]}]}
         with patch.object(dast, "INTERVAL", 0):
             dast.run(plan, writes=True, out=self.out / "runs")
         with patch("sys.stdout") as printed:
@@ -195,6 +217,12 @@ class MutateTests(unittest.TestCase):
         self.assertTrue(any(name.startswith("seen-") for name in acted), found)  # the javascript: link was rendered on the list
         self.assertIn("interpreter", {signal for name, signal in found if name.endswith("-quote") and name not in acted})  # the quote inside the JSON filter
         self.assertFalse([name for name in acted if name.endswith("-h-xfh")])  # the redirect ignores X-Forwarded-Host
+        rows = {row["case"]: row for row in mutate.triage(self.out / "mutated")}
+        # The id is code: the true condition answered as the original, the false one with no rows. The filter's name is data.
+        self.assertEqual([row["path"].split("?")[0] for name, row in rows.items() if name.endswith("-boolean")], ["/item"])
+        # The hook took a file address, and its test read the file back; the loopback address was delivered where the original was not.
+        self.assertIn("acted", {row["signal"] for name, row in rows.items() if name.endswith("-file-fire0")}, rows.keys())
+        self.assertIn("status", {row["signal"] for name, row in rows.items() if name.endswith("-loopback-fire0")}, rows.keys())
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):
