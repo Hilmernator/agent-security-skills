@@ -128,6 +128,9 @@ class Docs(Shop):
             return self.answer(401, "sign in")
         if self.path == "/docs":
             return self.answer(200, json.dumps([{"id": int(key), "title": "a document"} for key, owner in self.owners.items() if owner == user]))
+        if len(parts) == 3 and parts[1] == "page" and parts[2] in self.owners:  # a refusal that answers 200 and says so on the page
+            said = '<div class="alert alert-error">Permission denied</div>' if self.owners[parts[2]] != user else "<h1>a document</h1>"
+            return self.answer(200, f"<html><title>Document</title>{said}</html>")
         if len(parts) == 3 and parts[1] in ("docs", "safe") and parts[2] in self.owners:
             if parts[1] == "safe" and self.owners[parts[2]] != user:
                 return self.answer(404, "no such document")
@@ -262,7 +265,9 @@ class MutateTests(unittest.TestCase):
             {"id": "bob-docs", "path": "/docs", "session": "bob", "requires": ["bob-in"], "expect_status": [200]},
             {"id": "carol-docs", "path": "/docs", "session": "carol", "requires": ["carol-in"], "expect_status": [200]},
             {"id": "bob-doc", "path": "/docs/41", "session": "bob", "requires": ["bob-in"], "expect_status": [200]},
-            {"id": "bob-safe", "path": "/safe/41", "session": "bob", "requires": ["bob-in"], "expect_status": [200]}]}
+            {"id": "bob-safe", "path": "/safe/41", "session": "bob", "requires": ["bob-in"], "expect_status": [200]},
+            {"id": "bob-page", "path": "/page/41", "session": "bob", "requires": ["bob-in"], "expect_status": [200]},
+            {"id": "carol-page", "path": "/page/57", "session": "carol", "requires": ["carol-in"], "expect_status": [200]}]}
         with patch.object(dast, "INTERVAL", 0):
             dast.run(plan, writes=True, out=self.out / "runs")
         with patch("sys.stdout") as printed:
@@ -272,8 +277,9 @@ class MutateTests(unittest.TestCase):
             with patch.object(dast, "INTERVAL", 0):
                 dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "mutated")
         rows = mutate.triage(self.out / "mutated")
-        # carol's document, listed to her only, was read by bob on the route that checks no owner; the twin refused it
-        self.assertEqual({(row["path"], row["signal"]) for row in rows if row["case"].startswith("x")}, {("/docs/57", "crossed")})
+        # carol's document, listed to her only, was read by bob on the route that checks no owner; the twin refused it, and
+        # the page that refuses with a 200 said so, which is not a crossing
+        self.assertEqual({(row["path"], row["signal"]) for row in rows if row["case"].startswith("x")}, {("/docs/57", "crossed"), ("/page/57", "status")})
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):

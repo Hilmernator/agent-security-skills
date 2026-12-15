@@ -46,6 +46,7 @@ from urllib.parse import parse_qsl, quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dast  # noqa: E402  the runner beside this one: its plan checks and its cut of a plan to what a case needs
+import peek  # noqa: E402  its reading of what a page says about the request
 
 PLAIN = re.compile(r"[A-Za-z0-9_.~-]{1,40}\Z")
 PRODUCT = "128323"  # 9871 * 13: a page that shows it was asked to compute it
@@ -493,6 +494,23 @@ def accepted(base, cases):
 ACTED = [PRODUCT, "root:x:0:0", ") gid=", "[boot loader]", *FETCHED]
 
 
+REFUSING = re.compile(r"error|invalid|denied|not found|permission|not allowed|unauthori|forbidden|fail|does not exist|required|cannot|can't", re.I)
+
+
+def refused_in_body(text):
+    """A success status whose body says no: a JSON error field or success false, or a page whose title or messages say so."""
+    try:
+        answer = json.loads(text)
+        return isinstance(answer, dict) and (bool(answer.get("error") or answer.get("errors")) or answer.get("success") is False)
+    except ValueError:
+        page = peek.Page()
+        try:
+            page.feed(text[:500_000])
+        except Exception:  # a page the parser cannot read says nothing either way
+            return False
+        return any(REFUSING.search(said) for said in [page.title, *page.notices])
+
+
 def differ(one, other):
     """Two answers differ: another status, or bodies whose length apart from digits (an echoed value, a time, a count) is
     further apart than a token or a time could make it."""
@@ -543,7 +561,7 @@ def triage(out):
             case = cases.get(name, {})
             rows.append({"case": name, "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": row.get("status"),
                          "signal": ("acted" if 200 <= (row.get("status") or 0) < 300 else "status") if name.startswith("d")
-                         else ("crossed" if 200 <= (row.get("status") or 0) < 300 else "status") if name.startswith("x")
+                         else ("crossed" if 200 <= (row.get("status") or 0) < 300 and not refused_in_body(body) else "status") if name.startswith("x")
                          else "acted" if marks or "-h-" in name else "interpreter" if words else "status", "markers": marks + words,
                          **({"variant_of": case["after"][0]} if case.get("after") else {})})
     by_parameter = {}
