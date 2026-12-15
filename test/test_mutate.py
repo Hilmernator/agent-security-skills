@@ -39,6 +39,8 @@ class Shop(BaseHTTPRequestHandler):
             if "'" in term:
                 return self.answer(500, "You have an error in your SQL syntax near '" + term + "'")
             return self.answer(200, f"<p>Results for {term}</p>")
+        if url.path == "/notes" and signed_in:
+            return self.answer(200, "<ul>" + "".join(f"<li>{note}</li>" for note in self.server.notes) + "</ul>")
         if url.path.startswith("/items/") and signed_in:
             return self.answer(200, "item") if url.path[7:].isdigit() else self.answer(404, "no such item")
         self.answer(401, "sign in")
@@ -47,6 +49,9 @@ class Shop(BaseHTTPRequestHandler):
         sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/login" and sent.get("user") == "bob":
             return self.answer(200, "welcome", [("Set-Cookie", "sid=bob; Path=/")])
+        if self.path == "/notes" and "sid=bob" in self.headers.get("Cookie", ""):
+            self.server.notes.append(sent.get("text", ""))  # shown later on the list, unescaped
+            return self.answer(303, "", [("Location", "/notes")])
         if self.path == "/hooks" and "sid=bob" in self.headers.get("Cookie", ""):
             return self.answer(201, "saved")  # any address at all, the server's own included
         self.answer(401, "no")
@@ -55,6 +60,7 @@ class Shop(BaseHTTPRequestHandler):
 class MutateTests(unittest.TestCase):
     def setUp(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Shop)
+        server.notes = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join()))
@@ -95,6 +101,25 @@ class MutateTests(unittest.TestCase):
         self.assertEqual(inside, {"loopback", "any", "file", "metadata"})  # the hook takes any address; the other kinds only had to not break it
         quiet = [row for row in reports if row["id"].startswith("m") and any(case["id"] == row["id"] and case["path"].startswith("/items/") for case in varied)]
         self.assertTrue(quiet and all(row["state"] == "pass" for row in quiet), quiet)
+
+    def test_a_value_stored_and_shown_on_another_page_is_caught_where_it_is_shown(self):
+        plan = {"target": self.target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "note", "method": "POST", "path": "/notes", "session": "bob", "requires": ["sign-in"], "json": {"text": "milk"}, "expect_status": [303]},
+            {"id": "notes", "path": "/notes", "session": "bob", "requires": ["sign-in"], "expect_status": [200], "expect_text": ["milk"]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        with patch("sys.stdout") as printed:
+            self.assertEqual(mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans")]), 0)
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        rows = []
+        for name in told["plans"]:
+            with patch.object(dast, "INTERVAL", 0):
+                rows += dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "mutated")[1]["cases"]
+        failed = sorted(row["id"] for row in rows if row["state"] == "assertion-failed")
+        # The save itself answered as always (a redirect); the list it shows on is where the markup and the command were caught.
+        self.assertFalse([name for name in failed if name.startswith("m")], failed)
+        self.assertTrue([name for name in failed if name.startswith("seen-") and name.endswith("notes")], failed)
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):

@@ -7,7 +7,9 @@ and writes plans into the plans folder (mutate-01.json, ...) for dast.py. Each p
 sign-in, the cases its values come from) and, for each parameter of a case that worked (a query value, a form field, a JSON
 value, an id in the path), one variant per kind below. A variant fails its assertion when the answer is a server error, shows
 an interpreter's or a stack trace's words, evaluates the arithmetic it was sent, returns a system file, or writes the markup
-back unescaped: each failed variant is a candidate. A value that is a URL is also sent as an address inside (the instance
+back unescaped: each failed variant is a candidate. After the variants, each plan reads the pages of its run that worked again
+(`seen-…` cases), and none may hold a trace of them: a value stored and shown later, on another page or to another user, is
+caught there, and a markup trace names the variant that left it (`<dast-m4-2-markup>`). A value that is a URL is also sent as an address inside (the instance
 itself, `[::]`, a file, cloud metadata), and the answer must refuse it. Sign-ins are varied in a session of their own, so a failed variant does
 not sign the run's identities out. Deletes, races, witnesses and env-filled fields are left as they are.
 
@@ -26,14 +28,18 @@ import dast  # noqa: E402  the runner beside this one: its plan checks and its c
 PRODUCT = "128323"  # 9871 * 13: a page that shows it was asked to compute it
 SIGNS = ["SQL syntax", "SQLSTATE", "syntax error at or near", "unterminated quoted string", "Unclosed quotation mark", "ORA-0",
          "sqlite3.", "psycopg", "Traceback (most recent call last)", "java.lang.", "freemarker", "groovy.lang", "javax.el",
-         "<b>Warning</b>:", "<b>Fatal error</b>", "uid=0(", "root:x:0:0", "[boot loader]"]
-KINDS = {  # name: (value from the original, the words its answer must not hold)
-    "quote": (lambda value: f"{value}'\"", SIGNS),
-    "expr": (lambda value: "{{9871*13}}${9871*13}#{9871*13}<%=9871*13%>%{9871*13}", [PRODUCT, *SIGNS]),
-    "path": (lambda value: "../../../../../../../../../../etc/passwd", SIGNS),
-    "cmd": (lambda value: f"{value};id;`id`$(id)|id", SIGNS),
-    "markup": (lambda value: f"{value}<dast-{PRODUCT}>", [f"<dast-{PRODUCT}>", *SIGNS[:-3]]),
+         "<b>Warning</b>:", "<b>Fatal error</b>", ") gid=", "root:x:0:0", "[boot loader]"]
+KINDS = {  # name: (value from the original and the variant's id, the words its answer must not hold)
+    "quote": (lambda value, tag: f"{value}'\"", lambda tag: SIGNS),
+    "expr": (lambda value, tag: "{{9871*13}}${9871*13}#{9871*13}<%=9871*13%>%{9871*13}", lambda tag: [PRODUCT, *SIGNS]),
+    "path": (lambda value, tag: "../../../../../../../../../../etc/passwd", lambda tag: SIGNS),
+    "cmd": (lambda value, tag: f"{value};id;`id`$(id)|id", lambda tag: SIGNS),
+    "markup": (lambda value, tag: f"{value}<dast-{tag}>", lambda tag: [f"<dast-{tag}>", *SIGNS[:-3]]),
 }
+# What a variant leaves behind where it is shown later (a stored name, a preview, another user's page): the pages that worked
+# are read again after the variants, and none may hold the markup unescaped, the computed number, the file or the command's output.
+TRACES = ["<dast-m", PRODUCT, "root:x:0:0", ") gid="]
+VIEWS = 15
 REFUSALS = [400, 401, 403, 404, 405, 409, 413, 415, 422]
 URL = re.compile(r"[a-z][a-z0-9+.-]*://", re.I)
 # A value that is an address the server will call or open gets one the server must refuse to: itself, every address, a file,
@@ -43,16 +49,32 @@ INSIDE = {"loopback": "http://127.0.0.1:{port}/", "any": "http://[::]:{port}/", 
 KEPT = {"id", "path", "method", "headers", "headers_env", "json", "json_env", "form", "form_env", "multipart", "session", "requires", "timeout"}
 
 
+def views(plan, report):
+    """Re-reads of the GETs of a run that answered with success, each page and identity once: after the variants, none may hold
+    a trace of them."""
+    cases, seen, out = {case["id"]: case for case in plan["cases"]}, set(), []
+    for row in report["cases"]:
+        case = cases.get(row["id"])
+        if (case and case.get("method", "GET") == "GET" and row.get("state") == "pass" and 200 <= row.get("status", 0) < 300
+                and not {"witness", "parallel", "session_token"} & case.keys() and (case["path"], case.get("session")) not in seen):
+            seen.add((case["path"], case.get("session")))
+            again = {key: item for key, item in case.items() if key in KEPT}
+            again.update({"id": f"seen-{len(out)}-{case['id']}"[:64].rstrip("-"), "expect_status": [row["status"]], "forbid_text": TRACES,
+                          "requires": case.get("requires", []) + [case["id"]]})
+            out.append(again)
+    return out[:VIEWS]
+
+
 def worked(out):
-    """(plan, case) for each case that passed with a success status, newest run first, each request shape once."""
+    """(plan, case, status, views) for each case that passed with a success status, newest run first, each request shape once."""
     seen = set()
     for report in sorted(Path(out).glob("*/report.json"), key=lambda path: path.stat().st_mtime, reverse=True):
         source = report.parent / "private" / "plan.json"
         if not source.is_file():
             continue
-        plan = json.loads(source.read_text())
-        cases = {case["id"]: case for case in plan["cases"]}
-        for row in json.loads(report.read_text())["cases"]:
+        plan, answers = json.loads(source.read_text()), json.loads(report.read_text())
+        cases, pages = {case["id"]: case for case in plan["cases"]}, views(json.loads(source.read_text()), answers)
+        for row in answers["cases"]:
             case = cases.get(row["id"])
             if not case or row.get("state") != "pass" or not 200 <= row.get("status", 0) < 400:
                 continue
@@ -62,7 +84,7 @@ def worked(out):
                      tuple(sorted(dict(parse_qsl(urlsplit(case["path"]).query)))), tuple(sorted(case.get("form", {}))), tuple(sorted(case.get("json", {}) if isinstance(case.get("json"), dict) else [])))
             if shape not in seen:
                 seen.add(shape)
-                yield plan, case, row["status"]
+                yield plan, case, row["status"], pages
 
 
 def parameters(case):
@@ -133,16 +155,17 @@ def variants(plan, case, status, number):
     if signs_in:
         base["session"] = f"mutant-{number}"
         base.pop("requires", None)
-    statuses = sorted({status, *REFUSALS} | ({301, 302, 303} if 300 <= status < 400 else set()))
+    # a form that redirects when it saves shows itself again (200) when it refuses the value
+    statuses = sorted({status, *REFUSALS} | ({200, 301, 302, 303} if 300 <= status < 400 else set()))
     for count, (place, key, value) in enumerate(parameters(case)):
         if place == "segment" and not str(value).isdigit() and not str(value).startswith("{"):
             continue
         for kind, (make, words) in KINDS.items():
             if place == "segment" and kind == "markup":
                 continue
-            varied = changed(base, place, key, make(value))
-            varied.update({"id": f"m{number}-{count}-{kind}", "expect_status": statuses, "forbid_text": words,
-                           "after": [case["id"]]})
+            tag = f"m{number}-{count}-{kind}"
+            varied = changed(base, place, key, make(value, tag))
+            varied.update({"id": tag, "expect_status": statuses, "forbid_text": words(tag), "after": [case["id"]]})
             yield varied
         if isinstance(value, str) and URL.match(value):
             port = str(urlsplit(plan["target"]).port)
@@ -175,48 +198,40 @@ def main(argv):
     where = Path(argv[2])
     where.mkdir(parents=True, exist_ok=True)
     plans, made, asked, left = [], 0, 0, 0
-    groups = {}  # the variants of the cases of one plan share its sign-ins, so they are packed into as few plans as fit
-    for number, (plan, case, status) in enumerate(worked(argv[1])):
-        groups.setdefault(id(plan), (plan, []))[1].append((case, list(variants(plan, case, status, number))))
+    groups = {}  # the variants of the cases of one plan share its sign-ins and its pages, so they are packed into as few plans as fit
+    for number, (plan, case, status, pages) in enumerate(worked(argv[1])):
+        groups.setdefault(id(plan), (plan, pages, []))[2].append((case, list(variants(plan, case, status, number))))
 
-    def flush(plan, chosen, extra):
+    def flush(plan, chosen, extra, pages):
         nonlocal made
         if extra:
+            whole = cut(plan, chosen + [page["requires"][-1] for page in pages])
             name = where / f"mutate-{len(plans) + 1:02}.json"
-            whole = cut(plan, chosen)
-            name.write_text(json.dumps({**whole, "cases": whole["cases"] + extra}, indent=1))
+            name.write_text(json.dumps({**whole, "cases": whole["cases"] + extra + (pages if accepted(whole, extra + pages) else [])}, indent=1))
             plans.append(str(name))
             made += len(extra)
 
-    for plan, items in groups.values():
+    for plan, pages, items in groups.values():
+        sources = [page["requires"][-1] for page in pages]
         chosen, extra = [], []
         for case, more in items:
-            if made + len(extra) >= most:
-                left += len(more)
-                continue
-            base = cut(plan, chosen + [case["id"]])
-            if len(base["cases"]) + len(extra) + 1 > dast.LOCAL_CASES:
-                flush(plan, chosen, extra)
-                chosen, extra = [], []
-                base = cut(plan, [case["id"]])
-            chosen.append(case["id"])
             asked += len({variant["id"].rsplit("-", 1)[0] for variant in more})
             for variant in more:
                 if made + len(extra) >= most:
                     left += 1
-                elif len(base["cases"]) + len(extra) >= dast.LOCAL_CASES:
-                    flush(plan, chosen, extra)
-                    chosen, extra = [case["id"]], []
-                    base = cut(plan, chosen)
-                    if accepted(base, [variant]):
-                        extra.append(variant)
-                    else:
-                        left += 1
-                elif accepted({**base, "cases": base["cases"] + extra}, [variant]):
+                    continue
+                base = cut(plan, chosen + [case["id"]] + sources)
+                if extra and len(base["cases"]) + len(extra) + 1 + len(pages) > dast.LOCAL_CASES:
+                    flush(plan, chosen, extra, pages)
+                    chosen, extra = [], []
+                    base = cut(plan, [case["id"]] + sources)
+                if case["id"] not in chosen:
+                    chosen.append(case["id"])
+                if accepted(base, extra + [variant]):
                     extra.append(variant)
                 else:
                     left += 1
-        flush(plan, chosen, extra)
+        flush(plan, chosen, extra, pages)
     print(json.dumps({"plans": plans, "variants": made, "parameters": asked, "left_out": left}))
     return 0 if plans else 2
 
