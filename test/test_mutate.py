@@ -1,4 +1,6 @@
+import html
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -46,7 +48,10 @@ class Shop(BaseHTTPRequestHandler):
         self.answer(401, "sign in")
 
     def do_POST(self):
-        sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        try:
+            sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        except ValueError:
+            return self.answer(400, "not JSON")
         if self.path == "/login" and sent.get("user") == "bob":
             return self.answer(200, "welcome", [("Set-Cookie", "sid=bob; Path=/")])
         if self.path == "/notes" and "sid=bob" in self.headers.get("Cookie", ""):
@@ -57,9 +62,42 @@ class Shop(BaseHTTPRequestHandler):
         self.answer(401, "no")
 
 
+class Gate(Shop):
+    """An admin page whose check compares the exact path, a redirect back to the Referer, posts whose Markdown links are kept as
+    written, and a search whose filter is JSON in the query and breaks on a quote."""
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        signed_in = "sid=bob" in self.headers.get("Cookie", "")
+        if url.path.startswith("/admin") and signed_in:
+            return self.answer(403, "forbidden") if url.path == "/admin" else self.answer(200, "admin panel")
+        if url.path == "/go":
+            return self.answer(302, "", [("Location", self.headers.get("Referer") or "/home")])
+        if url.path == "/posts" and signed_in:
+            shown = [re.sub(r"\[([^]]*)\]\(([^)]*)\)", r'<a href="\2">\1</a>', html.escape(post, quote=False)) for post in self.server.notes]
+            return self.answer(200, "".join(f"<p>{post}</p>" for post in shown))
+        if url.path == "/find" and signed_in:
+            try:
+                name = json.loads(parse_qs(url.query).get("filter", ["{}"])[0]).get("name", "")
+            except (ValueError, AttributeError):
+                return self.answer(400, "bad filter")
+            return self.answer(500, "SQL syntax error near " + html.escape(name)) if "'" in name else self.answer(200, "found")
+        return super().do_GET()
+
+    def do_POST(self):
+        if self.path == "/posts":
+            try:
+                sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            except ValueError:
+                return self.answer(400, "not JSON")
+            self.server.notes.append(sent.get("body", ""))
+            return self.answer(201, "posted")
+        return super().do_POST()
+
+
 class MutateTests(unittest.TestCase):
-    def setUp(self):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Shop)
+    def setUp(self, handler=Shop):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         server.notes = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -82,10 +120,14 @@ class MutateTests(unittest.TestCase):
         with patch("sys.stdout") as printed:
             self.assertEqual(mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans")]), 0)
         told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
-        self.assertEqual((told["parameters"], told["left_out"]), (4, 0))  # the query, the id in the path, the sign-in's user, the address; not the refused read
+        self.assertEqual((told["parameters"], told["left_out"]), (6, 0))  # the query, the id in the path, the sign-in's user and headers, the address, the refused read
         cases = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"]]
         varied = [case for case in cases if case["id"].startswith("m")]
-        self.assertEqual(len(varied), 5 + 4 + 5 + 5 + 4)  # no markup in a path segment; an address is also sent as four inside
+        # the sign-in's user: five kinds, a scheme and two headers of elsewhere; the query: five; the id in the path: four (no
+        # markup); the address: five, a scheme and four addresses inside
+        self.assertEqual(len(varied), 8 + 5 + 4 + 10)
+        # The refused read is asked again where a router and its check can disagree, and none of those got through here.
+        self.assertTrue([case for case in cases if case["id"].startswith("d") and case["path"] == "/items/7/"])
         # A sign-in is varied in a session of its own, so the identity the other variants use stays signed in.
         self.assertEqual({case["session"] for case in varied if case["path"] == "/login"} & {"bob"}, set())
         reports = []
@@ -103,7 +145,8 @@ class MutateTests(unittest.TestCase):
         ranked = {(row["case"].rsplit("-", 1)[1], row["signal"]) for row in mutate.triage(self.out / "mutated") if row["path"].startswith("/search")}
         self.assertEqual(ranked, {("markup", "acted"), ("quote", "interpreter")})
         signals = [row["signal"] for row in mutate.triage(self.out / "mutated")]
-        self.assertEqual(signals, sorted(signals, key=["acted", "interpreter", "status", "breaks on any change"].index))
+        self.assertEqual(signals, sorted(signals, key=["acted", "interpreter", "status", "app-wide answer", "breaks on any change"].index))
+        self.assertFalse([row for row in reports if row["id"].startswith("d") and row["state"] != "pass"])
         quiet = [row for row in reports if row["id"].startswith("m") and any(case["id"] == row["id"] and case["path"].startswith("/items/") for case in varied)]
         self.assertTrue(quiet and all(row["state"] == "pass" for row in quiet), quiet)
 
@@ -125,6 +168,33 @@ class MutateTests(unittest.TestCase):
         # The save itself answered as always (a redirect); the list it shows on is where the markup and the command were caught.
         self.assertFalse([name for name in failed if name.startswith("m")], failed)
         self.assertTrue([name for name in failed if name.startswith("seen-") and name.endswith("notes")], failed)
+
+    def test_refusals_redirects_links_and_json_in_a_field_get_variants_of_their_own(self):
+        self.doCleanups()
+        self.setUp(Gate)
+        plan = {"target": self.target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "admin", "path": "/admin", "session": "bob", "requires": ["sign-in"], "expect_status": [403]},
+            {"id": "go", "path": "/go", "expect_status": [302]},
+            {"id": "post", "method": "POST", "path": "/posts", "session": "bob", "requires": ["sign-in"], "json": {"body": "hello"}, "expect_status": [201]},
+            {"id": "posts", "path": "/posts", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "find", "path": '/find?filter={"name":"lamp"}'.replace('"', "%22").replace("{", "%7B").replace("}", "%7D"), "session": "bob",
+             "requires": ["sign-in"], "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        with patch("sys.stdout") as printed:
+            self.assertEqual(mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans")]), 0)
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        for name in told["plans"]:
+            with patch.object(dast, "INTERVAL", 0):
+                dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "mutated")
+        found = {(row["case"], row["signal"]) for row in mutate.triage(self.out / "mutated")}
+        acted = {name for name, signal in found if signal == "acted"}
+        self.assertTrue(any(name.startswith("d") and name.endswith("-slash") for name in acted), found)  # /admin/ got through
+        self.assertTrue(any(name.endswith("-h-referer") for name in acted), found)  # the redirect followed the Referer
+        self.assertTrue(any(name.startswith("seen-") for name in acted), found)  # the javascript: link was rendered on the list
+        self.assertIn("interpreter", {signal for name, signal in found if name.endswith("-quote") and name not in acted})  # the quote inside the JSON filter
+        self.assertFalse([name for name in acted if name.endswith("-h-xfh")])  # the redirect ignores X-Forwarded-Host
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):

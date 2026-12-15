@@ -13,6 +13,12 @@ caught there, and a markup trace names the variant that left it (`<dast-m4-2-mar
 itself, `[::]`, a file, cloud metadata), and the answer must refuse it. Sign-ins are varied in a session of their own, so a failed variant does
 not sign the run's identities out. Deletes, races, witnesses and env-filled fields are left as they are.
 
+A request that was refused (401 or 403) is asked again where a router and its check can disagree (a trailing slash, `;x`,
+`/./`, the case of a letter, an encoded character) and with the mode selectors the app reads elsewhere (`service=`,
+`action=`); a success is a bypass. A redirect or a sign-in is sent with a Referer and a forwarded host of elsewhere, and
+must not redirect there. A text field also gets `javascript:` and `data:` links, which a page read again must not render. A
+field that carries JSON as text is varied inside. Past --max (900), every request gets its strongest kinds first.
+
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N}; exit 2 when the out folder holds no case that worked.
 
     mutate.py --triage <out folder>
@@ -31,6 +37,7 @@ from urllib.parse import parse_qsl, quote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dast  # noqa: E402  the runner beside this one: its plan checks and its cut of a plan to what a case needs
 
+PLAIN = re.compile(r"[A-Za-z0-9_.~-]{1,40}\Z")
 PRODUCT = "128323"  # 9871 * 13: a page that shows it was asked to compute it
 SIGNS = ["SQL syntax", "SQLSTATE", "syntax error at or near", "unterminated quoted string", "Unclosed quotation mark", "ORA-0",
          "sqlite3.", "psycopg", "Traceback (most recent call last)", "java.lang.", "freemarker", "groovy.lang", "javax.el",
@@ -41,11 +48,20 @@ KINDS = {  # name: (value from the original and the variant's id, the words its 
     "path": (lambda value, tag: "../../../../../../../../../../etc/passwd", lambda tag: SIGNS),
     "cmd": (lambda value, tag: f"{value};id;`id`$(id)|id", lambda tag: SIGNS),
     "markup": (lambda value, tag: f"{value}<dast-{tag}>", lambda tag: [f"<dast-{tag}>", *SIGNS[:-3]]),
+    # a link a sanitizer should drop: rendered from Markdown or kept in HTML, it runs or loads what the writer chose
+    "scheme": (lambda value, tag: f"[dast](javascript:alert({PRODUCT})) <a href=\"data:text/html,dast\">dast</a>",
+               lambda tag: ['href="javascript:', 'href="data:', *SIGNS[:-3]]),
 }
+BODY_ONLY = {"scheme"}  # kinds for text a page shows later, not for ids in a path or a query
 # What a variant leaves behind where it is shown later (a stored name, a preview, another user's page): the pages that worked
 # are read again after the variants, and none may hold the markup unescaped, the computed number, the file or the command's output.
-TRACES = ["<dast-m", PRODUCT, "root:x:0:0", ") gid="]
-VIEWS = 15
+TRACES = ["<dast-m", PRODUCT, "root:x:0:0", ") gid=", 'href="javascript:', 'href="data:']
+VIEWS = 25
+# A refusal (401, 403) is asked again the ways a router and the check in front of it can disagree about the path, and with the
+# selectors the app reads elsewhere to pick a mode or an action; a success is a bypass.
+SELECTORS = re.compile(r"service|action|mode|type|format|view|op|cmd|do|tab|scope", re.I)
+NOT_SUCCESS = [301, 302, 303, 307, 308, 400, 401, 403, 404, 405, 406, 409, 410, 411, 412, 413, 414, 415, 422, 429, 500, 501, 502, 503]
+ELSEWHERE = "dast-elsewhere.invalid"
 REFUSALS = [400, 401, 403, 404, 405, 409, 413, 415, 422]
 URL = re.compile(r"[a-z][a-z0-9+.-]*://", re.I)
 # A value that is an address the server will call or open gets one the server must refuse to: itself, every address, a file,
@@ -68,7 +84,7 @@ def views(plan, report):
             again.update({"id": f"seen-{len(out)}-{case['id']}"[:64].rstrip("-"), "expect_status": [row["status"]], "forbid_text": TRACES,
                           "requires": case.get("requires", []) + [case["id"]]})
             out.append(again)
-    return out[:VIEWS]
+    return out[:60]
 
 
 def worked(out):
@@ -82,11 +98,11 @@ def worked(out):
         cases, pages = {case["id"]: case for case in plan["cases"]}, views(json.loads(source.read_text()), answers)
         for row in answers["cases"]:
             case = cases.get(row["id"])
-            if not case or row.get("state") != "pass" or not 200 <= row.get("status", 0) < 400:
+            if not case or row.get("state") != "pass" or not (200 <= row.get("status", 0) < 400 or row.get("status") in (401, 403)):
                 continue
             if {"witness", "parallel"} & case.keys() or case.get("method", "GET") == "DELETE":
                 continue
-            shape = (case.get("method", "GET"), re.sub(r"/[0-9]+(?=/|$)|\{[a-z][a-z0-9_]*\}", "/x", case["path"].split("?")[0]),
+            shape = (row["status"] in (401, 403), case.get("session") if row["status"] in (401, 403) else None, case.get("method", "GET"), re.sub(r"/[0-9]+(?=/|$)|\{[a-z][a-z0-9_]*\}", "/x", case["path"].split("?")[0]),
                      tuple(sorted(dict(parse_qsl(urlsplit(case["path"]).query)))), tuple(sorted(case.get("form", {}))), tuple(sorted(case.get("json", {}) if isinstance(case.get("json"), dict) else [])))
             if shape not in seen:
                 seen.add(shape)
@@ -99,6 +115,7 @@ def parameters(case):
     path, _, query = case["path"].partition("?")
     for key, value in parse_qsl(query, keep_blank_values=True):
         yield "query", key, value
+        yield from nested("query", key, value)
     segments = path.split("/")
     for index in range(len(segments) - 1, 0, -1):
         if re.fullmatch(r"[0-9]+|\{[a-z][a-z0-9_]*\}", segments[index]):
@@ -106,6 +123,7 @@ def parameters(case):
             break
     for key, value in case.get("form", {}).items():
         yield "form", key, value
+        yield from nested("form", key, value)
 
     def leaves(value, trail):
         if isinstance(value, dict):
@@ -117,6 +135,27 @@ def parameters(case):
         elif isinstance(value, (str, int, float)) and not isinstance(value, bool) and trail:
             yield "json", trail, value
     yield from leaves(case.get("json"), ())
+
+
+def nested(place, key, value):
+    """The values inside a field that carries JSON as text (a filter, a chart's settings): ("nested", (place, key, trail), value)."""
+    if not isinstance(value, str) or value.lstrip()[:1] not in ("{", "["):
+        return
+    try:
+        inner = json.loads(value)
+    except ValueError:
+        return
+
+    def leaves(item, trail):
+        if isinstance(item, dict):
+            for name, part in list(item.items())[:20]:
+                yield from leaves(part, (*trail, name))
+        elif isinstance(item, list):
+            for index, part in enumerate(item[:3]):
+                yield from leaves(part, (*trail, index))
+        elif isinstance(item, (str, int, float)) and not isinstance(item, bool) and trail:
+            yield "nested", (place, key, trail), item
+    yield from leaves(inner, ())
 
 
 def encoded(original, value):
@@ -142,6 +181,15 @@ def changed(case, place, key, value):
         case["path"] = path + mark + query
     elif place == "form":
         case["form"][key] = value
+    elif place == "nested":
+        outer, name, trail = key
+        current = dict(parse_qsl(case["path"].partition("?")[2], keep_blank_values=True)) if outer == "query" else case["form"]
+        inner = json.loads(current[name])
+        holder = inner
+        for step in trail[:-1]:
+            holder = holder[step]
+        holder[trail[-1]] = value
+        return changed(case, outer, name, json.dumps(inner, separators=(",", ":")))
     else:
         holder = case["json"]
         for step in key[:-1]:
@@ -167,18 +215,65 @@ def variants(plan, case, status, number):
         if place == "segment" and not str(value).isdigit() and not str(value).startswith("{"):
             continue
         for kind, (make, words) in KINDS.items():
-            if place == "segment" and kind == "markup":
+            if place == "segment" and kind == "markup" or kind in BODY_ONLY and (place not in ("form", "json") or not isinstance(value, str)):
                 continue
             tag = f"m{number}-{count}-{kind}"
             varied = changed(base, place, key, make(value, tag))
             varied.update({"id": tag, "expect_status": statuses, "forbid_text": words(tag), "after": [case["id"]]})
             yield varied
-        if isinstance(value, str) and URL.match(value):
+        if isinstance(value, str) and URL.match(value) and place != "nested":
             port = str(urlsplit(plan["target"]).port)
             for kind, address in INSIDE.items():
                 varied = changed(base, place, key, address.replace("{port}", port))
                 varied.update({"id": f"m{number}-{count}-{kind}", "expect_status": REFUSALS, "forbid_text": SIGNS, "after": [case["id"]]})
                 yield varied
+    yield from headers_elsewhere(case, status, number, signs_in, base)
+
+
+def headers_elsewhere(case, status, number, signs_in, base):
+    """A redirect or a sign-in sent with a Referer and a forwarded host of elsewhere: the Location it answers must not follow them."""
+    if not (300 <= status < 400 or signs_in):
+        return
+    for kind, header in (("referer", {"Referer": f"http://{ELSEWHERE}/next"}), ("xfh", {"X-Forwarded-Host": ELSEWHERE})):
+        varied = json.loads(json.dumps(base))
+        varied["headers"] = {**varied.get("headers", {}), **header}
+        varied.update({"id": f"m{number}-h-{kind}", "expect_status": sorted({status, 200, *NOT_SUCCESS}), "forbid_headers": {"Location": ELSEWHERE},
+                       "after": [case["id"]]})
+        yield varied
+
+
+def selectors(plan):
+    """The query values the app reads to pick a mode or an action, from every case of the run: ("service", "upload-pack")."""
+    found = []
+    for case in plan["cases"]:
+        for name, value in parse_qsl(case.get("path", "").partition("?")[2]):
+            if SELECTORS.fullmatch(name) and PLAIN.fullmatch(value) and (name, value) not in found:
+                found.append((name, value))
+    return found[:6]
+
+
+def denials(plan, case, number):
+    """A refused request asked again where a router and its check may disagree: a trailing slash, a parameter after `;`, a
+    `/./`, the case of a letter, an encoded character, and the selectors the app reads elsewhere."""
+    path, mark, query = case["path"].partition("?")
+    segments = path.split("/")
+    last = segments[-1]
+    if not last or "{" in last:
+        return
+    forms = {"slash": path + "/", "semicolon": path + ";dast", "dot": "/" + segments[1] + "/." + path[len(segments[1]) + 1:] if len(segments) > 2 else None,
+             "case": "/".join(segments[:-1] + [last.swapcase()]) if last.lower() != last.upper() else None,
+             "encoded": "/".join(segments[:-1] + ["%{:02X}".format(ord(last[0])) + last[1:]]) if last[0].isalnum() else None}
+    for name, value in selectors(plan):
+        if f"{name}=" not in query:
+            forms[f"sel-{name}"] = path + "?" + (query + "&" if query else "") + f"{name}={value}"
+    base = {key: item for key, item in case.items() if key in KEPT}
+    for kind, varied_path in forms.items():
+        if not varied_path:
+            continue
+        if not kind.startswith("sel-") and mark:
+            varied_path += "?" + query
+        varied = {**base, "path": varied_path, "id": f"d{number}-{kind}"[:64], "expect_status": NOT_SUCCESS, "after": [case["id"]]}
+        yield varied
 
 
 def cut(plan, chosen):
@@ -219,14 +314,15 @@ def triage(out):
         cases = {case["id"]: case for case in json.loads(plan.read_text())["cases"]} if plan.is_file() else {}
         for row in json.loads(report.read_text())["cases"]:
             name = row["id"]
-            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-\d+-[a-z]+\Z|seen-", name):
+            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|d\d+-|seen-", name):
                 continue
             body = bodies.get(name, "")
             marks = [mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
             words = [word for word in SIGNS if word in body and word not in ACTED]
             case = cases.get(name, {})
             rows.append({"case": name, "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": row.get("status"),
-                         "signal": "acted" if marks else "interpreter" if words else "status", "markers": marks + words,
+                         "signal": ("acted" if 200 <= (row.get("status") or 0) < 300 else "status") if name.startswith("d")
+                         else "acted" if marks or "-h-" in name else "interpreter" if words else "status", "markers": marks + words,
                          **({"variant_of": case["after"][0]} if case.get("after") else {})})
     by_parameter = {}
     for row in rows:
@@ -257,13 +353,30 @@ def main(argv):
     if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--max"):
         print(__doc__, file=sys.stderr)
         return 2
-    most = int(argv[4]) if len(argv) == 5 else 600
+    most = int(argv[4]) if len(argv) == 5 else 900
     where = Path(argv[2])
     where.mkdir(parents=True, exist_ok=True)
     plans, made, asked, left = [], 0, 0, 0
     groups = {}  # the variants of the cases of one plan share its sign-ins and its pages, so they are packed into as few plans as fit
     for number, (plan, case, status, pages) in enumerate(worked(argv[1])):
-        groups.setdefault(id(plan), (plan, pages, []))[2].append((case, list(variants(plan, case, status, number))))
+        made_here = list(denials(plan, case, number)) if status in (401, 403) else list(variants(plan, case, status, number))
+        groups.setdefault(id(plan), (plan, pages, []))[2].append((case, made_here))
+    # When there are more variants than --max, every request gets its strongest kinds before any request gets the rest:
+    # bypasses and headers of elsewhere, then a quote, an expression and the addresses inside, then the others.
+    first = {"quote": 1, "expr": 1, "loopback": 1, "any": 1, "file": 2, "metadata": 2, "path": 2, "scheme": 2, "markup": 3, "cmd": 3}
+    order = []
+    for plan, pages, items in groups.values():
+        for case, more in items:
+            for turn, variant in enumerate(more):
+                kind = variant["id"].rsplit("-", 1)[1]
+                order.append(((0 if variant["id"].startswith("d") or "-h-" in variant["id"] else first.get(kind, 2)), turn, variant["id"]))
+    chosen_ids = {name for _, _, name in sorted(order)[:most]}
+    # The pages read again after the variants: first those beside the objects the variants changed (the same first two path
+    # segments: a report's other tabs, the list it shows in), then the rest, VIEWS at most.
+    for key, (plan, pages, items) in list(groups.items()):
+        near = {"/".join(case["path"].split("?")[0].split("/")[:3]) for case, _ in items}
+        ordered = sorted(pages, key=lambda page: "/".join(page["path"].split("?")[0].split("/")[:3]) not in near)
+        groups[key] = (plan, ordered[:VIEWS], items)
 
     def flush(plan, chosen, extra, pages):
         nonlocal made
@@ -280,7 +393,7 @@ def main(argv):
         for case, more in items:
             asked += len({variant["id"].rsplit("-", 1)[0] for variant in more})
             for variant in more:
-                if made + len(extra) >= most:
+                if variant["id"] not in chosen_ids:
                     left += 1
                     continue
                 base = cut(plan, chosen + [case["id"]] + sources)
