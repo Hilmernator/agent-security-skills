@@ -1191,6 +1191,35 @@ class DastTests(unittest.TestCase):
         self.assertEqual(rows["known-too"]["state"], "pass")  # another token, another name, another time: alike
         self.assertEqual((rows["unknown"]["state"], rows["unknown"]["differs"]), ("assertion-failed", ["failed", "Failed"]))
 
+    def test_options_and_head_are_reads_that_send_no_body(self):
+        class Verbs(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_OPTIONS(self):
+                self.send_response(204)
+                self.send_header("Allow", "GET, HEAD, DELETE")
+                self.end_headers()
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", "5")
+                self.end_headers()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Verbs)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        plan = {"target": f"http://127.0.0.1:{server.server_port}", "cases": [
+            {"id": "verbs", "method": "OPTIONS", "path": "/thing/1", "expect_status": [204], "expect_headers": {"Allow": "DELETE"}},
+            {"id": "head", "method": "HEAD", "path": "/thing/1", "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            _, report = dast.run(plan, writes=False, out=where)  # no --allow-writes: both are reads
+        self.assertEqual([(row["id"], row["state"]) for row in report["cases"]], [("verbs", "pass"), ("head", "pass")])
+        with self.assertRaises(ValueError):  # a read carries no body
+            dast.validate_plan({"target": "http://127.0.0.1:9000", "cases": [{"id": "x", "method": "OPTIONS", "path": "/", "json": {"a": 1}}]}, False)
+
     def test_a_long_id_replayed_as_another_identity_stays_a_valid_id(self):
         label = "bob-reads-the-organisation-tree-of-human-resources-anonymous-x"
         plan = dast.expanded({"target": "http://127.0.0.1:9000", "cases": [

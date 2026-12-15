@@ -41,7 +41,8 @@ ACTIVE_RULES = {6: "path traversal", 20019: "external redirect", 40003: "CRLF in
 SCAN_CASES, SCAN_MINUTES = 10, 5  # cases one plan may mark for the active scan, and how long the scan of all of them may take
 MAX_CASES, MAX_BODY, MAX_SENT = 50, 1024 * 1024, 64 * 1024
 LOCAL_CASES = 100  # a disposable instance on loopback takes twice the requests, and twice the time, of a deployed one
-METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+READS = ("GET", "HEAD", "OPTIONS")  # methods that send no body and change nothing
 OPTIONAL = {"headers", "headers_env", "expect_json", "requires", "after", "method", "json", "json_env", "form", "form_env", "multipart", "session", "expect_text", "forbid_text",
             "expect_headers", "forbid_headers", "session_token", "same_as", "like", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most", "about", "scan"}
 # What a refusal looks like when a case does not say: the statuses a replay under another identity (denied_to) must get.
@@ -169,7 +170,7 @@ def sent_body(case, absent=None):
 
 def changes_state(case):
     """False for a GET, and for a POST whose whole body is one JSON-RPC request that only reads."""
-    if case.get("method", "GET") == "GET":
+    if case.get("method", "GET") in READS:
         return False
     body = case.get("json")
     return not (case["method"] == "POST" and "json_env" not in case and isinstance(body, dict)
@@ -541,7 +542,7 @@ def check_plan(plan, writes, remote, policy, absent, seen):
             lowered.add(key.lower())
         method = case.get("method", "GET")
         if method not in METHODS:
-            raise ValueError("method must be GET, POST, PUT, PATCH or DELETE")
+            raise ValueError("method must be GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS")
         if "witness" in case and (case["witness"] not in plan.get("witnesses", {}) or method != "GET" or {"session", "headers_env", "policy", "parallel"} & case.keys()):
             raise ValueError("A witness case is a GET to a named witness, with no session, credentials or policy")
         if not isinstance(case.get("about", "x"), str) or not 1 <= len(case.get("about", "x")) <= 256:
@@ -559,8 +560,8 @@ def check_plan(plan, writes, remote, policy, absent, seen):
         whole_list = isinstance(case.get("json"), list) and bool(case["json"]) and "json_env" not in case  # a bulk route's body
         for field in ("json", "json_env", "form", "form_env", "multipart"):
             # An empty JSON object is a body some routes take (a trigger, an action with defaults); an empty form or list is a mistake.
-            if field in case and not (field == "json" and method != "GET" and (whole_list or case[field] == {})) and (
-                    method == "GET" or not isinstance(case[field], dict) or not case[field] or any(not isinstance(key, str) for key in case[field])):
+            if field in case and not (field == "json" and method not in READS and (whole_list or case[field] == {})) and (
+                    method in READS or not isinstance(case[field], dict) or not case[field] or any(not isinstance(key, str) for key in case[field])):
                 raise ValueError("json, form and multipart bodies must be objects on a state-changing case, nonempty but for json; json may also be a nonempty list, without json_env")
         if sum(bool(group & case.keys()) for group in ({"json", "json_env"}, {"form", "form_env"}, {"multipart"})) > 1:
             raise ValueError("A case sends one kind of body: json, form or multipart")
@@ -662,7 +663,7 @@ def request(origin, case, timeout, cookies=None, bearer=None, mcp_session=None):
         if response.getheader("Content-Encoding", "identity").lower() != "identity":
             raise ValueError("Compressed responses are not supported by this capture profile")
         length = response.getheader("Content-Length")
-        if length is not None and int(length) != len(body):
+        if length is not None and int(length) != len(body) and case.get("method") != "HEAD":  # HEAD names the length of a body it does not send
             raise ValueError("Incomplete response body")
         return response.status, response.getheaders(), body, headers, payload
     finally:
