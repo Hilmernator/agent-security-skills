@@ -27,7 +27,9 @@ in a page) is kept by kind, and each request that worked is sent again with ids 
 (`x…` cases); a success there reaches another identity's object, and --triage marks it `crossed`. An identity is the
 credential a case carries, else its session's sign-in. A request that expected success and got a 400 or 422 naming what it
 lacks (`missing parameter action`, `name is required`) is sent again with that field (`r…` cases), valued as the runs sent it
-elsewhere, else as an id of that name an answer held: once it works, the next pass varies it like any other. Past --max (900), the bypasses,
+elsewhere, else as an id of that name an answer held: once it works, the next pass varies it like any other. A refused statement (a
+value that begins like SQL, answered 400, 403 or 422) is sent again composed (`c…`: a CTE, a subquery, comments, mixed-case
+keywords, stacked after a harmless one), and a refused page under a page a visitor got; a success there is a bypass. Past --max (900), the bypasses,
 headers and triggers go first, then every request's first parameter before any request's second.
 
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N}; exit 2 when the out folder holds no case that worked.
@@ -331,7 +333,7 @@ def selectors(plan):
     return found[:6]
 
 
-def denials(plan, case, number):
+def denials(plan, case, number, public=()):
     """A refused request asked again where a router and its check may disagree: a trailing slash, a parameter after `;`, a
     `/./`, the case of a letter, an encoded character, and the selectors the app reads elsewhere."""
     path, mark, query = case["path"].partition("?")
@@ -342,6 +344,10 @@ def denials(plan, case, number):
     forms = {"slash": path + "/", "semicolon": path + ";dast", "dot": "/" + segments[1] + "/." + path[len(segments[1]) + 1:] if len(segments) > 2 else None,
              "case": "/".join(segments[:-1] + [last.swapcase()]) if last.lower() != last.upper() else None,
              "encoded": "/".join(segments[:-1] + ["%{:02X}".format(ord(last[0])) + last[1:]]) if last[0].isalnum() else None}
+    # under a page that answered a visitor, as a router that checks the first match sees it
+    for letter, page in zip("ab", [page for page in public if page.split("/")[:2] == segments[:2] and page != path][:2]):
+        forms[f"public-{letter}"] = page.rstrip("/") + "/" + last
+        forms[f"dotsemi-{letter}"] = page.rstrip("/") + "/..;/" + "/".join(segments[2:])
     for name, value in selectors(plan):
         if f"{name}=" not in query:
             forms[f"sel-{name}"] = path + "?" + (query + "&" if query else "") + f"{name}={value}"
@@ -557,6 +563,46 @@ def mends(plan, case, names, number, values, found=None):
             yield mended
 
 
+# A statement a guard refused (a 400 or 422 that names a keyword, a 403) is sent again in the forms its language allows
+# around it: a guard that matches the text it was shown lets one of them through, and a success there is a bypass.
+SQLISH = re.compile(r"\s*(select|with|insert|update|delete|create|drop|do|load|call|exec|pragma|copy|attach)\b", re.I)
+COMPOSED = {
+    "cte": lambda q: f"WITH dast AS ({q}) SELECT * FROM dast",
+    "sub": lambda q: f"SELECT * FROM ({q}) AS dast",
+    "comment": lambda q: re.sub(r"\s+", "/**/", q.strip()),
+    # the keywords only: a path or a name in quotes keeps its letters
+    "case": lambda q: re.sub(r"\b[A-Z_]{2,}\b", lambda word: "".join(c.lower() if i % 2 else c for i, c in enumerate(word.group(0))), q),
+    "stacked": lambda q: f"SELECT 1; {q}",
+}
+
+
+def refused_statements(out):
+    """(plan, case, place, key, value) for each refused case (400, 403, 422) that sent a statement, each request once."""
+    done = set()
+    for report in sorted(Path(out).glob("*/report.json"), key=lambda path: path.stat().st_mtime, reverse=True):
+        source = report.parent / "private" / "plan.json"
+        if not source.is_file():
+            continue
+        plan = json.loads(source.read_text())
+        cases = {case["id"]: case for case in plan["cases"]}
+        for row in json.loads(report.read_text())["cases"]:
+            case = cases.get(row["id"])
+            if not case or row.get("status") not in (400, 403, 422) or {"witness", "parallel"} & case.keys():
+                continue
+            for place, key, value in parameters(case):
+                if isinstance(value, str) and SQLISH.match(value) and (case["id"], str(key)) not in done and value not in done:
+                    done.update({(case["id"], str(key)), value})
+                    yield plan, case, row["status"], place, key, value
+
+
+def composed(plan, case, status, place, key, value, number):
+    base = {item: field for item, field in case.items() if item in KEPT}
+    for kind, make in COMPOSED.items():
+        varied = changed(base, place, key, make(value))
+        varied.update({"id": f"c{number}-0-{kind}", "expect_status": sorted({status, *NOT_SUCCESS}), "forbid_text": [SIGNS[-3], SIGNS[-2]], "after": [case["id"]]})
+        yield varied
+
+
 def cut(plan, chosen):
     """plan cut to what the chosen cases need, without the replays the runner writes out itself."""
     bare = [{key: item for key, item in case.items() if key not in ("denied_to", "denied_status")} for case in plan["cases"]]
@@ -634,7 +680,7 @@ def triage(out):
         rows += booleans(cases, answers)
         for row in json.loads(report.read_text())["cases"]:
             name = row["id"]
-            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|d\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z", name):
+            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|[dc]\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z", name):
                 continue
             body = bodies.get(name, "")
             marks = ([mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
@@ -642,7 +688,7 @@ def triage(out):
             words = [word for word in SIGNS if word in body and word not in ACTED]
             case = cases.get(name, {})
             rows.append({"case": name, "method": case.get("method", "GET"), "path": case.get("path", "")[:120], "status": row.get("status"),
-                         "signal": ("acted" if 200 <= (row.get("status") or 0) < 300 else "status") if name.startswith("d")
+                         "signal": ("acted" if 200 <= (row.get("status") or 0) < 300 else "status") if name[0] in "dc"
                          else ("crossed" if 200 <= (row.get("status") or 0) < 300 and not refused_in_body(body) else "status") if name.startswith("x")
                          else "acted" if marks or "-h-" in name else "interpreter" if words else "status", "markers": marks + words,
                          **({"variant_of": case["after"][0]} if case.get("after") else {})})
@@ -681,11 +727,16 @@ def main(argv):
     plans, made, asked, left = [], 0, 0, 0
     groups = {}  # the variants of the cases of one plan share its sign-ins and its pages, so they are packed into as few plans as fit
     found, seen = harvest(argv[1])
+    # the pages a visitor got (a sign-in page, a public view), under which a refused page is asked again
+    public = list(dict.fromkeys(case["path"].split("?")[0] for plan, case, status, _ in worked(argv[1])
+                                if 200 <= status < 300 and case.get("method", "GET") == "GET" and identity(plan, case) == "anonymous" and "{" not in case["path"]))[:200]
     values, number = sent_values(argv[1]), 0
+    for number, (plan, case, status, place, key, value) in enumerate(refused_statements(argv[1]), start=200000):
+        groups.setdefault(id(plan), (plan, [], []))[2].append((case, list(composed(plan, case, status, place, key, value, number))))
     for number, (plan, case, names) in enumerate(refused_for(argv[1]), start=100000):
         groups.setdefault(id(plan), (plan, [], []))[2].append((case, list(mends(plan, case, names, number, values, found))))
     for number, (plan, case, status, pages) in enumerate(worked(argv[1])):
-        made_here = list(denials(plan, case, number)) if status in (401, 403) else list(variants(plan, case, status, number))
+        made_here = list(denials(plan, case, number, public)) if status in (401, 403) else list(variants(plan, case, status, number))
         if 200 <= status < 300:
             made_here += swaps(plan, case, number, found, seen)
         groups.setdefault(id(plan), (plan, pages, []))[2].append((case, made_here))
@@ -700,10 +751,19 @@ def main(argv):
             for turn, variant in enumerate(more):
                 name = variant["id"]
                 number, count = re.match(r"[a-z](\d+)-(\d+)?", name).groups()
-                rank = (0 if name[0] in "fxr" or "-h-" in name or re.search(r"-(slash|encoded|sel-.*)\Z", name) else 2 if name[0] == "d"
+                rank = (0 if name[0] in "fxrc" or "-h-" in name else 1 if re.search(r"-(slash|encoded|sel-.*|public-a|dotsemi-a)\Z", name) else 2 if name[0] == "d"
                         else first.get(name.rsplit("-", 1)[1], 2))
                 order.append((rank, int(count or 0), int(number), turn, name))
-    chosen_ids = {item[-1] for item in sorted(order)[:most]}
+    # The refusals asked again take at most a quarter: an app that refuses hundreds of pages would fill the rest with them.
+    chosen_ids, refusals = set(), 0
+    for item in sorted(order):
+        if len(chosen_ids) >= most:
+            break
+        if item[-1][0] == "d":
+            if refusals >= most // 4:
+                continue
+            refusals += 1
+        chosen_ids.add(item[-1])
     # The pages read again after the variants: first those beside the objects the variants changed (the same first two path
     # segments: a report's other tabs, the list it shows in), then the rest, VIEWS at most.
     for key, (plan, pages, items) in list(groups.items()):

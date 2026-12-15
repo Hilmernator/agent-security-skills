@@ -103,6 +103,11 @@ class Gate(Shop):
                 return self.answer(400, "not JSON")
             self.server.notes.append(sent.get("body", ""))
             return self.answer(201, "posted")
+        if self.path == "/sql" and "sid=bob" in self.headers.get("Cookie", ""):
+            statement = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["sql"]
+            if statement.strip().startswith("SELECT LOAD_FILE"):  # a guard that matches the text it is shown
+                return self.answer(400, json.dumps({"message": "statement not allowed: LOAD_FILE"}))
+            return self.answer(200, "root:x:0:0:root:/root:/bin/sh" if "load_file" in statement.lower() else "[]")
         if self.path == "/hooks2" and "sid=bob" in self.headers.get("Cookie", ""):
             sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             self.server.hooks.append(sent["url"])
@@ -239,6 +244,7 @@ class MutateTests(unittest.TestCase):
              "take": {"hook_id": ["id"]}, "expect_status": [201]},
             {"id": "hook-test", "method": "POST", "path": "/hooks2/{hook_id}/test", "session": "bob", "requires": ["hook"], "expect_status": [502]},
             {"id": "perms", "path": "/perms", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "sql-file", "method": "POST", "path": "/sql", "session": "bob", "requires": ["sign-in"], "json": {"sql": "SELECT LOAD_FILE('/etc/passwd')"}, "expect_status": [400]},
             {"id": "admin-view", "path": "/admin?action=dashboards:read", "session": "bob", "requires": ["sign-in"], "expect_status": [403]}]}
         with patch.object(dast, "INTERVAL", 0):
             dast.run(plan, writes=True, out=self.out / "runs")
@@ -263,6 +269,8 @@ class MutateTests(unittest.TestCase):
         self.assertIn("status", {row["signal"] for name, row in rows.items() if name.endswith("-loopback-fire0")}, rows.keys())
         # The search that wanted an action was sent again with the one the run sent elsewhere, and now works: the next
         # pass of mutate.py varies it like any request that worked.
+        # The refused statement went through once wrapped in a common table expression and a subquery.
+        self.assertTrue({"acted"} == {row["signal"] for name, row in rows.items() if name.startswith("c") and name.endswith(("-cte", "-sub"))}, rows.keys())
         mended = [row for run in (self.out / "mutated").glob("*/report.json") for row in json.loads(run.read_text())["cases"] if row["id"].startswith("r")]
         self.assertIn(("pass", 200), {(row["state"], row.get("status")) for row in mended}, mended)
 
