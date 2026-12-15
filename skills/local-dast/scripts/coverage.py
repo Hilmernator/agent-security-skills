@@ -97,13 +97,31 @@ def pattern(path):
     """A route's path as a pattern, the query pairs it requires, and how literal it is (the better fit when two routes match).
     A route may name the query that selects what a page does (`/report.php?action=edit`): each action is then a route of its own."""
     parts = [part for part in path.split("?")[0].strip("/").split("/")]
-    regex = "/".join((".+" if TAIL.search(part) else "[^/]+") if PARAMETER.search(part) or "*" in part else re.escape(part) for part in parts)
+    pieces, score = [], 0.0
+    for part in parts:
+        if not PARAMETER.search(part) and "*" not in part:
+            pieces.append(re.escape(part))
+            score += 1
+        elif TAIL.search(part):
+            pieces.append(".+")
+            score -= 0.1  # the rest of the path: any other route that fits is the better fit
+        else:
+            # literal text beside a placeholder ({sha}.patch, {a}...{b}) must be there, and makes the route the better fit
+            texts = PARAMETER.split(part)
+            plain = all(not set("()[]^$|\\") & set(text) for text in texts)
+            pieces.append("[^/]+?".join(re.escape(text) for text in texts) if plain else "[^/]+")
+            score += 0.5 if plain and any(texts) else 0
     query = query_of(path)
-    return re.compile("/" + regex + "/?"), query, sum(not PARAMETER.search(part) and "*" not in part for part in parts) + len(query)
+    return re.compile("/" + "/".join(pieces) + "/?"), query, score + len(query)
+
+
+CREDENTIAL = re.compile(r"authorization|cookie|token|api-?key|session", re.I)
 
 
 def identity(case):
-    who = case.get("session") or "+".join(sorted(case.get("headers_env", {}).values())) or "anonymous"
+    # a credential taken from an answer and sent in headers ("token {carol_token}") is the identity of whoever it belongs to
+    taken = sorted(value for key, value in (case.get("headers") or {}).items() if CREDENTIAL.search(key) and "{" in str(value))
+    who = "+".join(taken) or case.get("session") or "+".join(sorted(case.get("headers_env", {}).values())) or "anonymous"
     tenant = sorted(f"{key}={value}" for key, value in (case.get("headers") or {}).items() if TENANT.search(key))
     return "@".join([who, *tenant])
 

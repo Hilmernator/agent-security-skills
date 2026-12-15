@@ -1259,6 +1259,14 @@ class DastTests(unittest.TestCase):
         reads = [{"session": "bob", "path": "/api/dashboards/x", "headers": {"X-Org-Id": "1"}}, {"session": "bob", "path": "/api/dashboards/x", "headers": {"X-Org-Id": "3"}}]
         self.assertEqual(len({coverage.identity(case) for case in reads}), 2)
         self.assertEqual(coverage.identity({"session": "bob", "headers": {"Accept": "text/html"}}), "bob")
+        # Tokens taken from answers are the identities they belong to.
+        self.assertEqual(len({coverage.identity({"session": "bob", "headers": {"Authorization": f"token {{{name}}}"}}) for name in ("bob_token", "carol_token")}), 2)
+        # Literal text beside a placeholder must be sent, and wins over a bare placeholder or the rest of the path.
+        routes = [{"method": "GET", "path": "/{owner}/{repo}/commit/{sha}"}, {"method": "GET", "path": "/{owner}/{repo}/commit/{sha}.patch"},
+                  {"method": "GET", "path": "/{owner}/{repo}/compare/{path}"}, {"method": "GET", "path": "/{owner}/{repo}/compare/{before}...{after}"}]
+        sent = [("GET", "/o/r/commit/x", "bob", "c", True), ("GET", "/o/r/commit/x.patch", "bob", "p", True), ("GET", "/o/r/compare/x...x", "bob", "d", True),
+                ("GET", "/o/r/compare/main/feature", "bob", "t", True)]
+        self.assertEqual((coverage.coverage(routes, sent)["missing"], coverage.coverage(routes, sent[:3])["missing"]), ([], ["GET /{owner}/{repo}/compare/{path}"]))
 
     def test_coverage_names_the_routes_no_case_ran_against_and_the_objects_only_one_identity_asked_for(self):
         server, target = self.server()
