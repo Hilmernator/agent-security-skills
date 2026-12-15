@@ -36,19 +36,25 @@ the reason the app gives it nothing to ask:
 
   unanswered      questions with no entry, or an entry with neither cases nor `why_not`
   unasked         questions whose cases did not run in any run under the out folder
+  unlisted        paths the instance announced about itself in an answer some run got (an OpenAPI or Swagger document,
+                  an API path written in a script or page it served), under a first segment the list already uses,
+                  that no route fits: the list was made from what the code declares, and the instance serves more.
+                  `SCRIPT <path>` is a script of the instance's own that a page it served loads and no case has read:
+                  read it (a GET in the next plan), and the paths written in it are compared too
   blocked         cases that never got an answer in any run, grouped by the head of their chain: the required case
                   that failed and its status (a 401, a 422 that names a field), or the runner's reason. Mend the head
                   from what the app said and run the chain again; a chain given up on is named in questions.json as
                   {"blocked": {"<case id>": "<what was tried>"}}
 
-Exit 0 when all seven lists are empty, 1 otherwise, 2 when the input cannot be read.
+Exit 0 when all eight lists are empty, 1 otherwise, 2 when the input cannot be read.
 It reads the private plans for methods, paths and identity labels only, and prints none of their values.
 """
+import base64
 import json
 from pathlib import Path
 import re
 import sys
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 # The questions of step 4. Every one is asked of this app, or the plan says why the app gives it nothing to ask.
 QUESTIONS = {
@@ -168,6 +174,74 @@ def blocked(out, waived):
     return [{"head": head, "status": status, "waiting": sorted(cases)} for (head, status), cases in sorted(chains.items(), key=lambda item: str(item[0]))]
 
 
+METHODS = {"get", "put", "post", "delete", "patch", "head", "options"}
+# A path written in a script or a page the instance served: quoted, under a word, at least two segments.
+LITERAL = re.compile(r"""["'`](/[A-Za-z][A-Za-z0-9_.-]*(?:/(?:[A-Za-z0-9_.:-]+|\$\{[^}]{1,40}\}|\{[^}/]{1,40}\}))+/?)["'`?]""")
+
+
+SCRIPT = re.compile(r"""<script[^>]*\bsrc=["']([^"'?#]+\.m?js)""", re.I)
+LIBRARY = re.compile(r"jquery|\.min\.js|/libs?/|node_modules|vendor|polyfill|i18n|bootstrap|/lib/", re.I)
+
+
+def unread_scripts(out):
+    """The scripts of the instance's own that its pages load and no run fetched."""
+    loaded, read = set(), set()
+    for har in Path(out).glob("*/private/traffic.har"):
+        for entry in json.loads(har.read_text())["log"]["entries"]:
+            page = urlsplit(entry["request"]["url"])
+            read.add(page.path)
+            content = entry["response"].get("content", {})
+            if "html" in content.get("mimeType", ""):
+                text = content.get("text", "")
+                text = base64.b64decode(text).decode("utf-8", "replace") if content.get("encoding") == "base64" else text
+                base = re.search(r"""<base[^>]*\bhref=["']([^"']+)""", text, re.I)
+                for source in SCRIPT.findall(text):
+                    where = urlsplit(urljoin(urljoin(entry["request"]["url"], base.group(1)) if base else entry["request"]["url"], source))
+                    if where.hostname in (page.hostname, "localhost", "127.0.0.1") and not LIBRARY.search(where.path):
+                        loaded.add(where.path)
+    return sorted(loaded - read)[:20]
+
+
+def announced(out):
+    """(method or None, path) for each path the instance announced in an answer under out: the paths of an OpenAPI or Swagger
+    document, and API paths written in the scripts and pages it served."""
+    texts = [path.read_text(errors="replace") for path in Path(out).glob("**/openapi.json")]
+    for har in Path(out).glob("*/private/traffic.har"):
+        for entry in json.loads(har.read_text())["log"]["entries"]:
+            content = entry["response"].get("content", {})
+            text = content.get("text", "")
+            texts.append(base64.b64decode(text).decode("utf-8", "replace") if content.get("encoding") == "base64" else text)
+    for text in texts:
+        try:
+            document = json.loads(text)
+        except ValueError:
+            document = None
+        if isinstance(document, dict) and isinstance(document.get("paths"), dict) and ("openapi" in document or "swagger" in document):
+            base = document.get("basePath") or ""
+            servers = document.get("servers") or [{}]
+            if not base and isinstance(servers[0], dict):
+                base = re.sub(r"^[a-z]+://[^/]*", "", str(servers[0].get("url", "")))
+            for path, operations in document["paths"].items():
+                for method in (operations if isinstance(operations, dict) else {}):
+                    if method.lower() in METHODS:
+                        yield method.upper(), (base.rstrip("/") + "/" + path.lstrip("/")) if base.startswith("/") else path
+        elif document is None:
+            for path in LITERAL.findall(text[:5_000_000]):
+                yield None, path
+
+
+def unlisted(routes, out):
+    """The announced paths no route fits, under a first segment some route has."""
+    shaped = [(route["method"].upper(), pattern(route["path"])[0]) for route in routes]
+    firsts = {route["path"].split("?")[0].strip("/").split("/")[0] for route in routes}
+    found = set()
+    for method, path in announced(out):
+        sent = re.sub(r"\$\{[^}]*\}|\{[^}/]*\}", "x", path.rstrip("/") or "/")
+        if sent.strip("/").split("/")[0] in firsts and not any((method in (None, verb)) and regex.fullmatch(sent) for verb, regex in shaped):
+            found.add(f"{method or 'ANY'} {path}")
+    return sorted(found) + [f"SCRIPT {path}" for path in unread_scripts(out)]
+
+
 def named(route):
     """Whether the route names an object: in its path, or (said by `object`) in its body or query string."""
     return bool(PARAMETER.search(route["path"]) or route.get("object"))
@@ -226,12 +300,13 @@ def main(argv):
         waived = answers.pop("blocked", {}) if isinstance(answers, dict) else {}
         if not isinstance(waived, dict) or not all(isinstance(reason, str) and reason.strip() for reason in waived.values()):
             raise ValueError
-        result = {**coverage(routes, cases), **questions(answers, {case[3] for case in cases}), "blocked": blocked(argv[2], waived)}
+        result = {**coverage(routes, cases), **questions(answers, {case[3] for case in cases}), "unlisted": unlisted(routes, argv[2]),
+                  "blocked": blocked(argv[2], waived)}
     except (OSError, ValueError, KeyError, TypeError):
         print(json.dumps({"status": "unreadable", "error": "routes.json is a nonempty list of {method, path} with optional who, object, why_not and one_identity; questions.json maps a question to {cases} or {why_not}; the folder holds dast.py runs"}))
         return 2
     print(json.dumps(result, indent=1))
-    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "never_worked", "unanswered", "unasked", "blocked")) else 0
+    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "never_worked", "unanswered", "unasked", "unlisted", "blocked")) else 0
 
 
 if __name__ == "__main__":

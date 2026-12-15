@@ -1268,6 +1268,27 @@ class DastTests(unittest.TestCase):
                 ("GET", "/o/r/compare/main/feature", "bob", "t", True)]
         self.assertEqual((coverage.coverage(routes, sent)["missing"], coverage.coverage(routes, sent[:3])["missing"]), ([], ["GET /{owner}/{repo}/compare/{path}"]))
 
+    def test_paths_the_instance_announces_that_no_route_fits_keep_coverage_open(self):
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        private = where / "run-1" / "private"
+        private.mkdir(parents=True)
+
+        def entry(url, mime, text):
+            return {"request": {"url": url}, "response": {"status": 200, "content": {"mimeType": mime, "text": text}}}
+        page = '<html><head><base href="/"></head><script src="public/build/app.js"></script><script src="/js/jquery.min.js"></script></html>'
+        description = json.dumps({"openapi": "3.0.0", "servers": [{"url": "/api"}], "paths": {"/docs/{id}": {"get": {}}, "/admin/keys": {"post": {}}}})
+        script = 'fetch(`/api/teams/${id}/members`); get("/api/docs/1"); load("/static/x.png");'
+        (private / "traffic.har").write_text(json.dumps({"log": {"entries": [
+            entry("http://127.0.0.1:9000/d/x/name", "text/html", page), entry("http://127.0.0.1:9000/api/openapi.json", "application/json", description)]}}))
+        routes = [{"method": "GET", "path": "/api/docs/{id}"}, {"method": "GET", "path": "/d/{uid}/{slug}"}]
+        # the description's admin route, and the script the page loads (a library is left out), unread so far
+        self.assertEqual(coverage.unlisted(routes, where), ["POST /api/admin/keys", "SCRIPT /public/build/app.js"])
+        (private / "traffic.har").write_text(json.dumps({"log": {"entries": [
+            entry("http://127.0.0.1:9000/d/x/name", "text/html", page), entry("http://127.0.0.1:9000/public/build/app.js", "application/javascript", script)]}}))
+        # read, the script names a route the list lacks; a path under a first segment the list never uses is not asked about
+        self.assertEqual(coverage.unlisted(routes, where), ["ANY /api/teams/${id}/members"])
+
     def test_coverage_names_the_routes_no_case_ran_against_and_the_objects_only_one_identity_asked_for(self):
         server, target = self.server()
         where = Path(tempfile.mkdtemp())
