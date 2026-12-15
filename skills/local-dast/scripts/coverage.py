@@ -21,7 +21,8 @@ ran (it got an answer) and its method and path fit the route. Prints one JSON ob
   one_identity    routes that name an object ({...}, :name or <name> in the path, or `"object": true` for an id that
                   travels in the body or the query string) and were sent by one identity only, with
                   no `one_identity` saying why that is enough: nobody asked whether a second user gets the same object
-  never_worked    routes that name an object where no case passed with a success status (2xx or 3xx): nobody showed
+  never_worked    routes that name an object, have no `why_not` (no identity that may use it exists in the test), and
+                  where no case passed with a success status (2xx or 3xx): nobody showed
                   that the route works for an object that exists, so a refusal there proves nothing. A case sent with a
                   made-up id gets a 404 from every route and asks none of them anything
   not_a_route     cases that ran against a path no route fits: the list is short of a route
@@ -81,6 +82,10 @@ QUESTIONS = {
     "model/spend": "runs at once against a balance; a limit on steps, tools or tokens per run",
 }
 PARAMETER = re.compile(r"\{[^/]*\}|:[A-Za-z_][A-Za-z0-9_]*|<[^/]*>")
+# A placeholder that stands for the rest of the path, several segments: {path}, {*rest}, {name:.*}, <path:name>, :path*, *, **.
+TAIL = re.compile(r"\*|<path:|[{:<](?:path|rest|splat|wildcard|tail|filepath|subpath)\b|\.\*|\.\+", re.I)
+# A literal header that picks the tenant a request acts in: the same account in another organisation is another identity.
+TENANT = re.compile(r"org|tenant|workspace|team|project|account|company|realm", re.I)
 
 
 def query_of(path):
@@ -92,13 +97,15 @@ def pattern(path):
     """A route's path as a pattern, the query pairs it requires, and how literal it is (the better fit when two routes match).
     A route may name the query that selects what a page does (`/report.php?action=edit`): each action is then a route of its own."""
     parts = [part for part in path.split("?")[0].strip("/").split("/")]
-    regex = "/".join((".+" if ":path" in part or part in ("*", "**") else "[^/]+") if PARAMETER.search(part) or "*" in part else re.escape(part) for part in parts)
+    regex = "/".join((".+" if TAIL.search(part) else "[^/]+") if PARAMETER.search(part) or "*" in part else re.escape(part) for part in parts)
     query = query_of(path)
     return re.compile("/" + regex + "/?"), query, sum(not PARAMETER.search(part) and "*" not in part for part in parts) + len(query)
 
 
 def identity(case):
-    return case.get("session") or "+".join(sorted(case.get("headers_env", {}).values())) or "anonymous"
+    who = case.get("session") or "+".join(sorted(case.get("headers_env", {}).values())) or "anonymous"
+    tenant = sorted(f"{key}={value}" for key, value in (case.get("headers") or {}).items() if TENANT.search(key))
+    return "@".join([who, *tenant])
 
 
 def ran_cases(out):
@@ -168,7 +175,7 @@ def coverage(routes, cases):
     return {"routes": len(routes), "covered": sum(bool(who) for who in seen.values()),
             "excused": sum(not seen[index] and bool(route.get("why_not")) for index, route in enumerate(routes)),
             "missing": missing, "one_identity": alone, "not_a_route": sorted(stray),
-            "never_worked": [name(route) for index, route in enumerate(routes) if seen[index] and index not in works and named(route)]}
+            "never_worked": [name(route) for index, route in enumerate(routes) if seen[index] and index not in works and named(route) and not route.get("why_not")]}
 
 
 def questions(answers, ran):

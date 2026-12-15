@@ -1248,6 +1248,18 @@ class DastTests(unittest.TestCase):
         self.assertEqual(result["not_a_route"], [])
         self.assertEqual(coverage.coverage(routes[:1] + routes[2:], [("GET", "/reports.php?action=edit", "bob", "edit", True)])["covered"], 1)
 
+    def test_a_tail_placeholder_takes_several_segments_and_a_tenant_header_is_another_identity(self):
+        routes = [{"method": "GET", "path": "/api/datasources/proxy/{id}/{path}"}, {"method": "GET", "path": "/files/<path:name>"},
+                  {"method": "GET", "path": "/api/users/:pathId"}, {"method": "GET", "path": "/api/admin/stats", "why_not": "no server-admin account exists in this test"},
+                  {"method": "GET", "path": "/api/dashboards/{uid}"}]
+        cases = [("GET", "/api/datasources/proxy/x/api/v1/query", "bob", "proxy", True), ("GET", "/files/a/b/c.txt", "bob", "file", True),
+                 ("GET", "/api/users/7/extra", "bob", "too-deep", True), ("GET", "/api/admin/stats", "bob", "admin", False)]
+        result = coverage.coverage(routes, cases)
+        self.assertEqual((result["not_a_route"], result["never_worked"]), (["too-deep"], []))  # the asked admin route is excused by its reason
+        reads = [{"session": "bob", "path": "/api/dashboards/x", "headers": {"X-Org-Id": "1"}}, {"session": "bob", "path": "/api/dashboards/x", "headers": {"X-Org-Id": "3"}}]
+        self.assertEqual(len({coverage.identity(case) for case in reads}), 2)
+        self.assertEqual(coverage.identity({"session": "bob", "headers": {"Accept": "text/html"}}), "bob")
+
     def test_coverage_names_the_routes_no_case_ran_against_and_the_objects_only_one_identity_asked_for(self):
         server, target = self.server()
         where = Path(tempfile.mkdtemp())
