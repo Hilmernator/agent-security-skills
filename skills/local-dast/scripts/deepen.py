@@ -101,7 +101,8 @@ def main(argv):
     save()
     steps_told = {name: {key: value for key, value in step.items() if key != "plans"} | {"plans": len(step["plans"])}
                   for name, step in state["steps"].items()}
-    print(json.dumps({"done": True, "steps": steps_told, "triage": triage.get("counts", {}), "first": triage.get("first", [])}, indent=1))
+    print(json.dumps({"done": True, "steps": steps_told, "triage": triage.get("counts", {}), "first": triage.get("first", []),
+                      **({"took_effect": triage["took_effect"]} if triage.get("took_effect") else {})}, indent=1))
     return 0
 
 

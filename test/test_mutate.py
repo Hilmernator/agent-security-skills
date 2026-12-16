@@ -553,6 +553,9 @@ class MutateTests(unittest.TestCase):
                           # a new card has a page of its own, not the one read back: the making cannot be judged there, and says so
                           ("/cards", "unjudged", ("the owner's own write did not show on the page read back",))})
         self.assertEqual(told["writes"], 4)  # the card's making, its edit, its rename and its delete
+        # what each identity's own writes changed, proven by its read-back: a list to set against what its role may do
+        self.assertEqual({(row["method"], row["path"], row["as"]) for row in mutate.took_effect(self.out / "matrix")},
+                         {("POST", "/cards/{card}/edit", "bob"), ("POST", "/cards/{card}/rename", "bob")})
 
     def test_an_address_is_sent_as_the_inside_in_every_spelling_and_a_host_field_as_a_host_inside(self):
         plan = {"target": "http://127.0.0.1:8080", "cases": [

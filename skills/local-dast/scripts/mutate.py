@@ -61,7 +61,8 @@ fresh object, and the owner's read of it must still answer 200. The owner's own 
 nothing; what the owner reads back does. Writes whose path names settings, members, roles, keys, hooks, access or a
 delete go first, 150 at most. Prints {"plans": [...], "writes": N, "left_out": {reason: N}}; --triage marks a marker the
 owner read back, or a delete that took, `crossed` "as <identity>", and a write the owner's own page did not show
-`unjudged`.
+`unjudged`; it lists apart (`took_effect`) each write whose owner's own marked request showed, by identity, to set
+against what that identity's role may do.
 
     mutate.py --triage <out folder>
 
@@ -891,8 +892,7 @@ def triage(out):
                 controls.setdefault(judged.group(1), []).append(row.get("state") != "pass")
             elif row.get("state") == "assertion-failed" and judged.group(0).rsplit("-", 1)[0] not in reported:
                 reported.add(judged.group(0).rsplit("-", 1)[0])
-                who = re.sub(r"\Amx\d+[b-h]-", "", write.get("session", "")) or "+".join(
-                    sorted(value for key, value in write.get("headers_env", {}).items() if key.lower() in AUTH)) or "anonymous"
+                who = who_of(write)
                 rows.append({"case": row["id"], "method": write.get("method", "GET"), "path": write.get("path", "")[:120], "status": row.get("status"),
                              "signal": "crossed", "markers": [f"as {who}"], "variant_of": write.get("id", "")})
         for number, failed in controls.items():
@@ -941,6 +941,36 @@ def triage(out):
             row["signal"] = "app-wide answer"
     rank = {"acted": 0, "crossed": 1, "interpreter": 2, "status": 3, "app-wide answer": 4, "breaks on any change": 5, "unjudged": 6}
     return sorted(rows, key=lambda row: (rank[row["signal"]], row["case"]))
+
+
+def who_of(case):
+    """The identity a matrix case asks as, for a report: its session, its credential variables, or the value its
+    credential header takes; anonymous when it carries none."""
+    if case.get("session"):
+        return re.sub(r"\Amx\d+[b-h]-", "", case["session"])
+    names = sorted(value for key, value in case.get("headers_env", {}).items() if key.lower() in AUTH)
+    names += sorted(name for key, value in case.get("headers", {}).items() if key.lower() in AUTH for name in dast.REFERENCE.findall(str(value)))
+    return "+".join(names) or "anonymous"
+
+
+def took_effect(out):
+    """The writes the write matrix proved each identity's own request made: the owner's marked write showed on a page it
+    read back (`w<n>-a-r…` passed). One row per method, path and identity, to set against what that identity's role may do:
+    a write that took effect for a role that may only read is a broken access check with its proof."""
+    rows, seen = [], set()
+    for report in sorted(coverage.reports(out)):
+        plan = report.parent / "private" / "plan.json"
+        cases = {case["id"]: case for case in json.loads(plan.read_text())["cases"]} if plan.is_file() else {}
+        for row in json.loads(report.read_text())["cases"]:
+            found = re.fullmatch(r"(w\d+)-a-r\d*", row["id"])
+            write = cases.get(f"{found.group(1)}-a", {}) if found else {}
+            if not found or row.get("state") != "pass" or not write:
+                continue
+            key = (write.get("method", "GET"), write["path"][:120], who_of(write))
+            if key not in seen:
+                seen.add(key)
+                rows.append({"method": key[0], "path": key[1], "as": key[2], "case": row["id"]})
+    return rows
 
 
 class Forms(HTMLParser):
@@ -1329,7 +1359,9 @@ def main(argv):
     if len(argv) == 3 and argv[1] == "--triage":
         found = triage(argv[2])
         counts = {signal: sum(row["signal"] == signal for row in found) for signal in ("acted", "crossed", "interpreter", "status", "app-wide answer", "breaks on any change", "unjudged")}
-        print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "crossed", "interpreter", "status")][:40]}, indent=1))
+        effects = took_effect(argv[2])
+        print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "crossed", "interpreter", "status")][:40],
+                          **({"took_effect": effects[:80]} if effects else {})}, indent=1))
         return 0
     if len(argv) == 4 and argv[1] == "--matrix":
         where = Path(argv[3])
