@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: `discover` asks the usual places of API descriptions and API group lists as well (`apis`, `openapi/v3`, `v3/api-docs` and others), and SKILL.md has a route that moved (301, 308, a 410 that names its successor) asked at its new place.
 - local-dast: SKILL.md makes identities that differ by grant, not by role: a same-role peer without an object's own grant, and the admin of a tenant the test made, who asks the admin routes with that tenant selected. A case one role down is refused by the role check and never reaches the object check.
 - local-dast: a secret-shaped value is one candidate (`secret:<kind>:<field>`) however many answers carried it, with the field that holds it, the host a URL with credentials points at, and the identities that saw it, a visitor's first; `ledger.py` takes a disposition for it by that id. Before, a hit on every page read as noise and was never assessed.
 - local-dast: `mutate.py` under `--max` gives each parameter every kind of variant before the next parameter, and names the kinds the cap cut (`left_out_kinds`); before, the cap cut path, markup and command variants of every parameter first.
