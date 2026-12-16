@@ -165,7 +165,7 @@ class Desk(Shop):
             token = f"tok{len(self.server.hooks)}x{threading.get_ident() % 1000}"
             self.server.hooks.append(token)
             return self.answer(200, '<html><form method="post" action="/desk"><input type="hidden" name="csrf" value="' + token + '">'
-                               '<input type="hidden" name="draft" value=""><select name="kind"><option value="a">A</option><option value="b">B</option>'
+                               '<input type="hidden" name="draft" value=""><input name="owner" value="bob"><select name="kind"><option value="a">A</option><option value="b">B</option>'
                                '</select><input name="title"><button type="submit" name="go">Save</button></form>'
                                '<form method="post" action="/password"><input type="password" name="pw"><input name="again"></form>'
                                '<form action="https://elsewhere.example/x"><input name="q"></form></html>', [("Content-Type", "text/html")])
@@ -276,7 +276,7 @@ class MutateTests(unittest.TestCase):
         self.assertEqual((told["pages"], told["forms"]), (1, 1))  # the password form and the other origin's are left alone
         written = json.loads(Path(told["plans"][0]).read_text())
         sent = next(case for case in written["cases"] if case.get("method") == "POST" and case["path"] == "/desk")
-        self.assertEqual((sent["form"]["draft"], sorted(sent["form"])), ("", ["csrf", "draft", "kind", "title"]))
+        self.assertEqual((sent["form"]["draft"], sent["form"]["owner"], sorted(sent["form"])), ("", "bob", ["csrf", "draft", "kind", "owner", "title"]))
         self.assertNotIn("tok", json.dumps(written))  # the token is taken when the plan runs, never written into it
         with patch.object(dast, "INTERVAL", 0):
             _, report = dast.run(written, writes=True, out=self.out / "runs")
@@ -334,6 +334,17 @@ class MutateTests(unittest.TestCase):
         # the variants are not varied again: the second pass had only what the first one mended or opened
         again = [case for name in Path(self.out / "runs" / "deepen" / "again").glob("*.json") for case in json.loads(name.read_text())["cases"]]
         self.assertFalse([case["id"] for case in again if case.get("after", [None])[0] in ("sign-in", "desk", "export", "g0-page")])
+
+    def test_the_name_an_identity_signs_in_with_is_not_varied_where_a_write_sends_it_again(self):
+        plan = {"target": self.target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob", "password": "pw-1"}, "expect_status": [200]},
+            {"id": "profile", "method": "POST", "path": "/profile", "session": "bob", "requires": ["sign-in"], "json": {"user": "bob", "bio": "hello"}, "expect_status": [200]},
+            {"id": "settings", "method": "POST", "path": "/user/settings", "session": "bob", "requires": ["sign-in"], "form": {"full_name": "Bob B", "website": "x"}, "expect_status": [200]}]}
+        varied = {case["json"]["user"] for case in mutate.each_variant(plan, plan["cases"][1], 200, 1) if "json" in case}
+        self.assertEqual(varied, {"bob"})  # the bio was varied, the name it signs in with was not
+        fields = {key for case in mutate.each_variant(plan, plan["cases"][2], 200, 2) for key, value in case.get("form", {}).items()
+                  if value != plan["cases"][2]["form"][key]}
+        self.assertEqual(fields, {"website"})  # a settings page's name fields are left alone
 
     def test_a_value_stored_and_shown_on_another_page_is_caught_where_it_is_shown(self):
         plan = {"target": self.target, "cases": [

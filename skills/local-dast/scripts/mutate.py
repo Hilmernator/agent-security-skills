@@ -287,6 +287,19 @@ def signs_in(plan, case):
     return "session_token" in case or first.get(case.get("session")) == case["id"]
 
 
+ACCOUNT_PAGE = re.compile(r"settings|profile|account|/user\b|/me\b", re.I)  # where a write may rename the identity
+ACCOUNT_FIELD = re.compile(r"user_?name|login|e_?mail|name|full_?name", re.I)
+
+
+def signed_in_as(plan, case):
+    """The values the sign-in of case's session sent, but its password: the account's name or address."""
+    sign_in = next((item for item in plan["cases"] if "session" in item and item["session"] == case.get("session")), None)
+    if not sign_in or sign_in is case:
+        return set()
+    sent = {**(sign_in.get("form") or {}), **(sign_in.get("json") if isinstance(sign_in.get("json"), dict) else {})}
+    return {value for name, value in sent.items() if isinstance(value, str) and len(value) >= 3 and not re.search(r"pass|secret|token|otp|code", name, re.I)}
+
+
 def each_variant(plan, case, status, number):
     first = {}
     for item in plan["cases"]:
@@ -299,8 +312,13 @@ def each_variant(plan, case, status, number):
         base.pop("requires", None)
     # a form that redirects when it saves shows itself again (200) when it refuses the value
     statuses = sorted({status, *REFUSALS} | ({200, 301, 302, 303} if 300 <= status < 400 else set()))
+    # The name or address the identity signs in with, sent again in a profile or settings write: varied, it renames the
+    # account and every later sign-in of the run fails. The sign-in itself is varied in a session of its own.
+    own = set() if signs_in else signed_in_as(plan, case)
     for count, (place, key, value) in enumerate(parameters(case)):
         if place == "segment" and not str(value).isdigit() and not str(value).startswith("{"):
+            continue
+        if isinstance(value, str) and value in own or (ACCOUNT_PAGE.search(case["path"]) and ACCOUNT_FIELD.fullmatch(str(key))):
             continue
         for kind, (make, words) in KINDS.items():
             if place == "segment" and kind == "markup" or kind in BODY_ONLY and (place not in ("form", "json") or not isinstance(value, str)):
@@ -880,6 +898,11 @@ def form_cases(case, text, status, number):
         values = {}
         for name, (kind, filled) in form["fields"].items():
             if not dast.PART.fullmatch(name) or kind in ("file", "submit", "button", "image", "reset"):
+                continue
+            if kind not in ("hidden", "select", "radio", "checkbox", "textarea") and filled:
+                # what the page filled in is sent as it is, as a browser does: a profile form keeps the account's name
+                if len(filled) <= 200 and "\n" not in filled:
+                    values[name] = filled
                 continue
             if kind in ("hidden", "select", "radio", "checkbox") and filled is not None:
                 if filled == "":
