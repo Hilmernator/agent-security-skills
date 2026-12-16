@@ -1286,8 +1286,12 @@ def main():
         import coverage as asked
         chains = asked.blocked(args.out, {})[:12]
     shaped = [group["id"] for group in report.get("secrets", [])]
+    # Until the forms are sent and every parameter varied, the run is not finished, whatever the routes say.
+    deepen = {}
+    if args.out and asked.deepened(args.out):
+        deepen = {"deepen": f"not done: once the access plans have run, scripts/deepen.py {args.out} with this run's ZAP or --http-only option, until it says done"}
     print(json.dumps({"status": report["status"], "report": str(directory / "report.json"), "review": str(directory / "review.md"), "routes": left,
-                      **({"blocked": chains} if chains else {}), **({"secret_shaped": shaped} if shaped else {})}))
+                      **({"blocked": chains} if chains else {}), **({"secret_shaped": shaped} if shaped else {}), **deepen}))
     return {"no-candidates": 0, "candidates": 1, "incomplete": 2}[report["status"]]
 
 

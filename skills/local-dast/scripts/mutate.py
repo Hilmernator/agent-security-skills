@@ -1,6 +1,6 @@
 """Plans that send every parameter of the requests that worked again with values an interpreter or a file path would act on.
 
-    mutate.py <out folder> <plans folder> [--max N]
+    mutate.py <out folder> <plans folder> [--max N] [--newer-than FILE]
 
 Reads every run under the out folder (report.json and private/plan.json), takes each case that passed with a success status,
 and writes plans into the plans folder (mutate-01.json, ...) for dast.py. Each plan holds the cases a variant needs (its
@@ -148,18 +148,28 @@ def views(plan, report):
     return out[:60]
 
 
+SINCE = 0.0  # --newer-than: only the runs made after this time are varied; ids and values are still read from every run
+VARIANT = re.compile(r"(?:[mdcxf]\d+-|seen-)")  # the cases this script wrote: varied once, never again
+
+
+def fresh(out):
+    return [report for report in coverage.reports(out) if report.stat().st_mtime > SINCE]
+
+
 def worked(out):
-    """(plan, case, status, views) for each case that passed with a success status, newest run first, each request shape once."""
+    """(plan, case, status, views) for each case that passed with a success status, newest run first, each request shape once.
+    With --newer-than, a shape an older run already had is left out: the newer runs repeat the requests they vary."""
     seen = set()
-    for report in sorted(coverage.reports(out), key=lambda path: path.stat().st_mtime, reverse=True):
+    for report in sorted(coverage.reports(out), key=lambda path: (path.stat().st_mtime > SINCE, path.stat().st_mtime), reverse=SINCE == 0.0):
         source = report.parent / "private" / "plan.json"
         if not source.is_file():
             continue
         plan, answers = json.loads(source.read_text()), json.loads(report.read_text())
-        cases, pages = {case["id"]: case for case in plan["cases"]}, views(json.loads(source.read_text()), answers)
+        older = report.stat().st_mtime <= SINCE
+        cases, pages = {case["id"]: case for case in plan["cases"]}, None if older else views(json.loads(source.read_text()), answers)
         for row in answers["cases"]:
             case = cases.get(row["id"])
-            if not case or row.get("state") != "pass" or not (200 <= row.get("status", 0) < 400 or row.get("status") in (401, 403)):
+            if not case or VARIANT.match(row["id"]) or row.get("state") != "pass" or not (200 <= row.get("status", 0) < 400 or row.get("status") in (401, 403)):
                 continue
             if {"witness", "parallel"} & case.keys() or case.get("method", "GET") == "DELETE" or (case.get("method", "GET") != "GET" and ENDS.search(case["path"])):
                 continue
@@ -168,7 +178,8 @@ def worked(out):
                      tuple(sorted(dict(parse_qsl(urlsplit(case["path"]).query)))), tuple(sorted(case.get("form", {}))), tuple(sorted(case.get("json", {}) if isinstance(case.get("json"), dict) else [])))
             if shape not in seen:
                 seen.add(shape)
-                yield plan, case, row["status"], pages
+                if not older:
+                    yield plan, case, row["status"], pages
 
 
 def parameters(case):
@@ -572,7 +583,7 @@ def refused_for(out):
     """(plan, case, names) for each case that expected success and got a 400 or 422 whose answer names what it lacks, each
     request once."""
     done = set()
-    for report in sorted(coverage.reports(out), key=lambda path: path.stat().st_mtime, reverse=True):
+    for report in sorted(fresh(out), key=lambda path: path.stat().st_mtime, reverse=True):
         source, har = report.parent / "private" / "plan.json", report.parent / "private" / "traffic.har"
         if not source.is_file() or not har.is_file():
             continue
@@ -668,7 +679,7 @@ COMPOSED = {
 def refused_statements(out):
     """(plan, case, place, key, value) for each refused case (400, 403, 422) that sent a statement, each request once."""
     done = set()
-    for report in sorted(coverage.reports(out), key=lambda path: path.stat().st_mtime, reverse=True):
+    for report in sorted(fresh(out), key=lambda path: path.stat().st_mtime, reverse=True):
         source = report.parent / "private" / "plan.json"
         if not source.is_file():
             continue
@@ -957,6 +968,11 @@ def main(argv):
         plans, pages, made = form_plans(argv[2], where)
         print(json.dumps({"plans": plans, "pages": pages, "forms": made}))
         return 0 if plans else 2
+    global SINCE
+    if "--newer-than" in argv[3:]:
+        at = argv.index("--newer-than")
+        SINCE = Path(argv[at + 1]).stat().st_mtime
+        argv = argv[:at] + argv[at + 2:]
     if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--max"):
         print(__doc__, file=sys.stderr)
         return 2
@@ -970,11 +986,12 @@ def main(argv):
     public = list(dict.fromkeys(case["path"].split("?")[0] for plan, case, status, _ in worked(argv[1])
                                 if 200 <= status < 300 and case.get("method", "GET") == "GET" and identity(plan, case) == "anonymous" and "{" not in case["path"]))[:200]
     values, number = sent_values(argv[1]), 0
-    for number, (plan, case, status, place, key, value) in enumerate(refused_statements(argv[1]), start=200000):
+    for number, (plan, case, status, place, key, value) in enumerate(refused_statements(argv[1]), start=500000 if SINCE else 200000):
         groups.setdefault(id(plan), (plan, [], []))[2].append((case, list(composed(plan, case, status, place, key, value, number))))
-    for number, (plan, case, names) in enumerate(refused_for(argv[1]), start=100000):
+    for number, (plan, case, names) in enumerate(refused_for(argv[1]), start=400000 if SINCE else 100000):
         groups.setdefault(id(plan), (plan, [], []))[2].append((case, list(mends(plan, case, names, number, values, found))))
-    for number, (plan, case, status, pages) in enumerate(worked(argv[1])):
+    # a second pass numbers its variants apart from the first's, so the triage never takes one for the other
+    for number, (plan, case, status, pages) in enumerate(worked(argv[1]), start=300000 if SINCE else 0):
         made_here = list(denials(plan, case, number, public)) if status in (401, 403) else list(variants(plan, case, status, number))
         if 200 <= status < 300:
             made_here += swaps(plan, case, number, found, seen)

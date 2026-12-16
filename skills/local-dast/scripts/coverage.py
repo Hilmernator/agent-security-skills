@@ -46,7 +46,10 @@ the reason the app gives it nothing to ask:
                   from what the app said and run the chain again; a chain given up on is named in questions.json as
                   {"blocked": {"<case id>": "<what was tried>"}}
 
-Exit 0 when all eight lists are empty, 1 otherwise, 2 when the input cannot be read.
+  deepen          ["not done"] until `deepen.py` has finished on this out folder: the forms the pages showed, every
+                  parameter of every request that worked varied, and the triage
+
+Exit 0 when all nine lists are empty, 1 otherwise, 2 when the input cannot be read.
 It reads the private plans for methods, paths and identity labels only, and prints none of their values.
 """
 import base64
@@ -299,6 +302,15 @@ def read_routes(path):
     return routes
 
 
+def deepened(out):
+    """[] when deepen.py has finished on the out folder, else ["not done"]."""
+    state = Path(out) / "deepen" / "deepen.json"
+    try:
+        return [] if json.loads(state.read_text()).get("done") else ["not done"]
+    except (OSError, ValueError, AttributeError):
+        return ["not done"]
+
+
 def main(argv):
     if len(argv) not in (3, 4):
         print(__doc__)
@@ -311,12 +323,12 @@ def main(argv):
         if not isinstance(waived, dict) or not all(isinstance(reason, str) and reason.strip() for reason in waived.values()):
             raise ValueError
         result = {**coverage(routes, cases), **questions(answers, {case[3] for case in cases}), "unlisted": unlisted(routes, argv[2]),
-                  "blocked": blocked(argv[2], waived)}
+                  "blocked": blocked(argv[2], waived), "deepen": deepened(argv[2])}
     except (OSError, ValueError, KeyError, TypeError):
         print(json.dumps({"status": "unreadable", "error": "routes.json is a nonempty list of {method, path} with optional who, object, why_not and one_identity; questions.json maps a question to {cases} or {why_not}; the folder holds dast.py runs"}))
         return 2
     print(json.dumps(result, indent=1))
-    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "never_worked", "unanswered", "unasked", "unlisted", "blocked")) else 0
+    return 1 if any(result[name] for name in ("missing", "one_identity", "not_a_route", "never_worked", "unanswered", "unasked", "unlisted", "blocked", "deepen")) else 0
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: `deepen.py` runs the forms, two passes of `mutate.py` and the triage as one command that stops by itself before a shell's time limit and goes on where it stopped; the runner and `coverage.py` say `deepen: not done` until it has finished. Runs had skipped the mutation step altogether. `mutate.py` no longer varies its own variants again, and `--newer-than` varies only what newer runs added.
 - local-dast: `coverage.py` asks three more questions: a value one identity holds claimed by another through every other route that takes it, an id another tenant shows in public sent where one's own object takes such an id, and one's own setting that steers a flow changed and the flow run again.
 - local-dast: `mutate.py` asks a request that sends, fetches, renders or reads something with the parameter names no form shows (`file`, `url`, `template`, `next` and their kin), judged by the file, the computed number or a redirect elsewhere in the answer.
 - local-dast: `mutate.py` sends each value breaking out of the string it lands in (`'+(9871*13)+'`, a `concat` kind), and a refused statement in each slot of a larger one (a CTE before a set operation, each branch of one, a scalar subquery, `EXISTS`, `HAVING`, after `ORDER BY`), not only nested deeper.

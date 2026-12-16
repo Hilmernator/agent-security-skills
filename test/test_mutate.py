@@ -309,6 +309,32 @@ class MutateTests(unittest.TestCase):
         found = {row["case"]: row["signal"] for row in mutate.triage(self.out / "mutated")}
         self.assertEqual({name.rsplit("-", 1)[1] for name, signal in found.items() if "-n-" in name and signal == "acted"}, {"file"}, found)
 
+    def test_deepen_sends_the_forms_varies_what_worked_and_goes_on_where_it_stopped(self):
+        import coverage
+        import deepen
+        self.doCleanups()
+        self.setUp(Desk)
+        plan = {"target": self.target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "desk", "path": "/desk", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "export", "path": "/export?id=1", "session": "bob", "requires": ["sign-in"], "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        self.assertEqual(coverage.deepened(self.out / "runs"), ["not done"])
+        with patch("sys.stdout") as printed:  # no time at all: it stops before the first plan and says so
+            self.assertEqual(deepen.main(["deepen.py", str(self.out / "runs"), "--max", "40", "--minutes", "0", "--http-only"]), 3)
+        self.assertFalse(json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))["done"])
+        with patch("sys.stdout") as printed:
+            self.assertEqual(deepen.main(["deepen.py", str(self.out / "runs"), "--max", "40", "--http-only"]), 0)
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        self.assertEqual((told["done"], told["steps"]["forms"]["forms"]), (True, 1))
+        self.assertTrue(self.server.notes)  # the form went through with the page's own token
+        self.assertIn("-n-file", " ".join(row["case"] for row in told["first"] if row["signal"] == "acted"))
+        self.assertEqual(coverage.deepened(self.out / "runs"), [])
+        # the variants are not varied again: the second pass had only what the first one mended or opened
+        again = [case for name in Path(self.out / "runs" / "deepen" / "again").glob("*.json") for case in json.loads(name.read_text())["cases"]]
+        self.assertFalse([case["id"] for case in again if case.get("after", [None])[0] in ("sign-in", "desk", "export", "g0-page")])
+
     def test_a_value_stored_and_shown_on_another_page_is_caught_where_it_is_shown(self):
         plan = {"target": self.target, "cases": [
             {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
