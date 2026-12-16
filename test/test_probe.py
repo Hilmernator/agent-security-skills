@@ -107,6 +107,8 @@ class Vulnerable(BaseHTTPRequestHandler):
             if "sid=first" not in self.headers.get("Cookie", ""):
                 return self.answer(302, "", extra=[("Location", "/login")])
             return self.answer(200, '<a href="/inside">inside</a>', extra=[("Set-Cookie", "csrf=t1; Path=/; HttpOnly")])
+        if url.path == "/sandboxed":  # an uploaded file served under a CSP sandbox: the page's storage cannot be opened
+            return self.answer(200, "<html><body>a file</body></html>", extra=[("Content-Security-Policy", "sandbox")])
         if url.path == "/inside":  # the session is still needed, beside the new cookie
             good = {"sid=first", "csrf=t1"} <= {part.strip() for part in self.headers.get("Cookie", "").split(";")}
             return self.answer(200, "inside") if good else self.answer(302, "", extra=[("Location", "/login")])
@@ -306,6 +308,12 @@ class AttackProbeTest(unittest.TestCase):
         self.assertEqual([(row["path"], row["status"]) for row in summary["pages"]], [("/rotating", 200), ("/inside", 200)])
         # the session cookie the probe put in is not reported as the app's; the token the app set, with its own flags, is
         self.assertEqual([(c["name"], c["httpOnly"]) for c in summary["cookies"]], [("csrf", True)])
+
+    @unittest.skipUnless(shutil.which("uv"), "uv not installed")
+    def test_the_browser_reads_a_sandboxed_page_whose_storage_cannot_be_opened(self):
+        code, summary = probe("browser", self.origin, "--path", "/sandboxed", "--out", self.out, "--seconds", "120")
+        self.assertEqual(code, 0, summary)
+        self.assertEqual([(row["path"], row["status"]) for row in summary["pages"]], [("/sandboxed", 200)])
 
     def test_a_verifier_that_trusts_the_alg_and_a_common_key_is_named(self):
         code, summary = probe("jwt", self.origin, "--path", "/me", "--as", "user", "Authorization", "DAST_PROBE_JWT", "--out", self.out,

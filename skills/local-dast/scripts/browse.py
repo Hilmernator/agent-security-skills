@@ -64,7 +64,7 @@ def main():
                     target = urlsplit(urljoin(origin + path, link))
                     if f"{target.scheme}://{target.netloc}" == origin and target.path not in seen:
                         queue.append(target.path + (f"?{target.query}" if target.query else ""))
-        storage = page.evaluate("() => { const out = []; for (const s of [localStorage, sessionStorage]) for (let i = 0; i < s.length; i++) out.push([s === localStorage ? 'local' : 'session', s.key(i), s.getItem(s.key(i))]); return out; }") if visited else []
+        storage = page.evaluate("() => { const out = []; for (const name of ['localStorage', 'sessionStorage']) { let s; try { s = window[name]; } catch (e) { continue; } if (!s) continue; for (let i = 0; i < s.length; i++) out.push([name === 'localStorage' ? 'local' : 'session', s.key(i), s.getItem(s.key(i))]); } return out; }") if visited else []
         cookies = context.cookies()
         browser.close()
     json.dump({"pages": visited,
