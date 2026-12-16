@@ -4,6 +4,7 @@
     deepen.py <out folder> [--max N] [--minutes M] <dast.py options: --http-only, or --zap-archive Z --java J>
 
 One command for what mutate.py does in steps, so that none of them is left out:
+  0. `mutate.py --crawl`, three times: as each identity, the links its pages showed that it had not asked;
   1. `mutate.py --forms`: each form the runs' pages showed, sent by the identity that saw it;
   2. `mutate.py --matrix`: each write that worked, sent again as every other identity, judged by what the owner reads back;
   3. `mutate.py`: each parameter of every request that worked, with every kind of value, and the refusals asked again;
@@ -73,7 +74,8 @@ def main(argv):
             save()
         return True
 
-    steps = [("forms", lambda: mutate("--forms", out, where / "forms")),
+    steps = [*((f"crawl{depth}", lambda depth=depth: mutate("--crawl", out, where / f"crawl{depth}")) for depth in (1, 2, 3)),
+             ("forms", lambda: mutate("--forms", out, where / "forms")),
              ("matrix", lambda: mutate("--matrix", out, where / "matrix")),
              ("vary", lambda: mutate(out, where / "vary", "--max", most)),
              ("again", lambda: mutate(out, where / "again", "--max", most, "--newer-than", state_file))]

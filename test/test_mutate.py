@@ -235,6 +235,32 @@ class Board(Shop):
         return self.answer(302, "", [("Location", f"/cards/{found.group(1)}")])
 
 
+class Site(Shop):
+    """Pages a signed-in user reaches only by following links: the home page links to a page that links on, relatively, to a
+    form; to sign out, to a delete done by a GET, to a style sheet and to another host. A visitor gets a public page that
+    links to a page of its own."""
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if "sid=bob" not in self.headers.get("Cookie", ""):
+            if url.path == "/about":
+                return self.answer(200, '<html><a href="/about/team">team</a></html>')
+            if url.path == "/about/team":
+                return self.answer(200, "<html>the team</html>")
+            return self.answer(302, "", [("Location", "/about")])
+        if url.path in ("/logout", "/item"):
+            self.server.notes.append(url.path + "?" + url.query)  # what a crawl must never ask
+            return self.answer(200, "<html>done</html>")
+        pages = {"/": '<a href="/p1">one</a><a href="/logout">out</a><a href="/item?id=3&amp;action=delete">del</a>'
+                      '<a href="/static/app.css">css</a><a href="https://elsewhere.example/x">away</a>',
+                 "/p1": '<a href="p3">three</a><a href="/p2#top">two</a>',
+                 "/p2": '<form method="post" action="/p2"><input type="hidden" name="csrf" value="tok"><input name="title"></form>',
+                 "/p3": "page three"}
+        if url.path in pages:
+            return self.answer(200, f"<html>{pages[url.path]}</html>")
+        return self.answer(404, "no such page")
+
+
 class MutateTests(unittest.TestCase):
     def setUp(self, handler=Shop):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -569,6 +595,33 @@ class MutateTests(unittest.TestCase):
         self.assertFalse(any("-host" in name for name in sent if name.startswith("m1-1-")))  # a sender's name is no host
         sent = {case["id"]: case["json"]["url"] for case in mutate.each_variant(plan, plan["cases"][2], 201, 2) if case["id"].startswith("m2-0-")}
         self.assertTrue({"http://[::1]:8080/", "http://[::ffff:127.0.0.1]:8080/", "http://2130706433:8080/"} <= set(sent.values()), sent)
+
+    def test_each_identity_follows_the_links_its_pages_show_and_the_forms_it_finds_are_sent(self):
+        self.doCleanups()
+        self.setUp(Site)
+        plan = {"target": self.target, "cases": [
+            {"id": "visit", "path": "/about", "expect_status": [200]},
+            {"id": "bob-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "bob-home", "path": "/", "session": "bob", "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        for step in ("crawl1", "crawl2", "crawl3"):
+            with patch("sys.stdout") as printed:
+                mutate.main(["mutate.py", "--crawl", str(self.out / "runs"), str(self.out / step)])
+            told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+            for name in told["plans"]:
+                with patch.object(dast, "INTERVAL", 0):
+                    dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "runs")
+        asked = {(case.get("session"), case["path"]) for name in (self.out / "crawl1").glob("*.json") for case in json.loads(name.read_text())["cases"]}
+        asked |= {(case.get("session"), case["path"]) for step in ("crawl2", "crawl3") for name in (self.out / step).glob("*.json")
+                  for case in json.loads(name.read_text())["cases"]}
+        self.assertTrue({"/p1", "/p2", "/p3"} <= {path for session, path in asked if session}, asked)
+        self.assertIn((None, "/about/team"), asked)  # the visitor follows the visitor's links
+        self.assertEqual(self.server.notes, [])  # never the sign-out, the GET that deletes, nor anything elsewhere
+        self.assertFalse(any("static" in path or "elsewhere" in path for _, path in asked), asked)
+        (self.out / "forms").mkdir()
+        forms = mutate.form_plans(str(self.out / "runs"), self.out / "forms")[0]
+        self.assertIn("/p2", {case["path"] for name in forms for case in json.loads(Path(name).read_text())["cases"] if case.get("method") == "POST"})
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):

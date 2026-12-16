@@ -50,6 +50,14 @@ Sign-in, sign-out and password forms and forms sent elsewhere are left alone; an
 whose value a later request cannot carry is left out. Writes forms-01.json, ...; prints {"plans": [...], "pages": N,
 "forms": N}. A form that works is varied by the next plain pass like any other request.
 
+    mutate.py --crawl <out folder> <plans folder>
+
+As each identity (a sign-in taken over from its own plan, its credential, or none), the links to its own origin that the
+HTML pages it got showed and that it has not asked yet, 90 a step and 400 in all: the pages a run reaches only by
+following links, and with them the forms `--forms` sends. Never a sign-out, a link whose words say it deletes or changes
+something (delete, remove, disable, reset, cancel, run, ...), a static file or another host. Prints {"plans": [...],
+"pages": N}.
+
     mutate.py --matrix <out folder> <plans folder>
 
 Each write an identity made that worked, sent again as every other identity the runs signed in as (5 at most, without a
@@ -999,7 +1007,7 @@ class Forms(HTMLParser):
 
 FILLS = {"email": "dast-{run}@example.test", "number": "1", "range": "1", "url": "https://example.test/", "date": "2026-01-02",
          "datetime-local": "2026-01-02T10:00", "time": "10:00", "month": "2026-01", "week": "2026-W01", "tel": "5550100", "color": "#123456"}
-FORMS = 150
+FORMS = 250
 
 
 def form_cases(case, text, status, number):
@@ -1117,15 +1125,16 @@ ANY_STATUS = sorted({200, 201, 202, 204, 301, 302, 303, 307, 308, *REFUSALS, 500
 
 
 def entries_of(report):
-    """(case id, method, status, headers, text, path sent) of a run's HAR, in the order sent."""
+    """(case id, method, status, headers, text, path and query sent) of a run's HAR, in the order sent."""
     har = report.parent / "private" / "traffic.har"
     for entry in json.loads(har.read_text())["log"]["entries"] if har.is_file() else []:
         content = entry["response"].get("content", {})
         text = content.get("text", "")
         if content.get("encoding") == "base64":
             text = base64.b64decode(text).decode("utf-8", "replace")
-        yield (entry.get("comment"), entry["request"]["method"], entry["response"].get("status"), entry["response"].get("headers", []), text,
-               urlsplit(entry["request"]["url"]).path)
+        yield (entry.get("comment"), entry["request"]["method"], entry["response"].get("status"),
+               [(item["name"], item["value"]) for item in entry["response"].get("headers", [])], text,
+               urlsplit(entry["request"]["url"]).path + ("?" + urlsplit(entry["request"]["url"]).query if urlsplit(entry["request"]["url"]).query else ""))
 
 
 def renamed(cases, prefix):
@@ -1161,6 +1170,7 @@ VERBS = re.compile(r"/(?:edit|update|save|settings|rename|change)\Z", re.I)
 def located(case, entry):
     """Where a write redirected, with the values its path took written as the names it took them by."""
     _, _, status, headers, _, path = entry
+    path = path.split("?")[0]
     where = next((value for key, value in headers if key.lower() == "location"), "") if 300 <= (status or 0) < 400 else ""
     where = urlsplit(where).path if where else ""
     template = case["path"].split("?")[0].split("/")
@@ -1201,9 +1211,10 @@ def sign_ins(plan):
     return {found.get(session, name) for session, name in first.items()}
 
 
-def matrix_plans(out, where):
-    """Plans that send each write again as each other identity; (plans, writes, counts)."""
-    runs, people, pages = [], {}, {}
+def gather(out):
+    """Every run under out, oldest first, as (plan, cases by id, rows by id, HAR entries, run tag); the identities a request
+    may be sent as, by name; the pages each identity got (path, text), and the paths each identity asked, as sent."""
+    runs, people, pages, asked = [], {}, {}, {}
     for report in sorted(coverage.reports(out), key=lambda path: path.stat().st_mtime):
         source = report.parent / "private" / "plan.json"
         if not source.is_file():
@@ -1236,11 +1247,85 @@ def matrix_plans(out, where):
                 people[who] = ("headers", own)
             elif case.get("session") in used and signin.get(case["session"], first.get(case["session"])) == case["id"]:
                 people[who] = ("session", plan, case["id"])
-        for name, method, status, _, text, _ in sent:
+        for name, method, status, _, text, path in sent:
             case = cases.get(name)
+            if case and method == "GET":
+                asked.setdefault(identity(plan, case), set()).add(path)
             if case and method == "GET" and status == 200 and "{" not in case["path"] and not SKIP.match(name):
                 pages.setdefault(identity(plan, case), []).append((case["path"], text))
     people = {who: spec for who, spec in people.items() if spec}
+    return runs, people, pages, asked
+
+
+# The crawl. A run asks the pages its plans name; the pages an identity reaches only by following links (an object's
+# other tabs, a settings page under a menu, the form behind them) are never asked, and their forms never sent. Each step
+# reads every HTML page each identity got, takes the links to its own origin that it has not asked yet, and asks them as
+# that identity: a sign-in taken over from its own plan, its credential, or none. Never a sign-out, a link whose words
+# say it deletes or changes something, a static file or another host.
+STATIC = re.compile(r"\.(?:css|less|scss|js|mjs|map|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|webp|mp4|zip|gz|tgz|pdf)\Z", re.I)
+RISKY = re.compile(r"(?:\A|[/_.?&=-])(?:delete|remove|destroy|drop|purge|kill|disable|enable|toggle|revoke|reset|uninstall|truncate|clear|"
+                   r"approve|reject|cancel|restart|shutdown|execute|run|leave|archive|transfer|unlink|unwatch|unstar)(?:[/_.?&=-]|\Z)", re.I)
+CRAWL, CRAWLED = 90, 400  # pages one identity asks in one step, and in all
+SEEN = sorted({200, 201, 204, 301, 302, 303, 304, 307, 308, 400, 401, 403, 404, 405, 410, 500, 502, 503})
+
+
+def crawl_plans(out, where):
+    """Plans that ask, as each identity, the links its pages showed that it has not asked yet; (plans, pages)."""
+    runs, people, _, _ = gather(out)
+    links, asked, crawled = {}, {}, Counter()
+    for plan, cases, rows, sent, tag in runs:
+        for name, method, status, headers, text, path in sent:
+            case = cases.get(name)
+            if not case or method != "GET":
+                continue
+            who = (identity(plan, case), plan["target"])
+            asked.setdefault(who, set()).add(path)
+            crawled[who] += bool(re.match(r"k\d+-\d+\Z", name))
+            kind = next((value for key, value in headers if key.lower() == "content-type"), "")
+            if status != 200 or "html" not in kind:
+                continue
+            for href in HREF.findall(text):
+                link = urljoin(path, html.unescape(href)).split("#")[0]
+                bare = link.split("?")[0]
+                if (link.startswith("/") and not link.startswith("//") and not STATIC.search(bare) and not RISKY.search(link) and "&" not in bare
+                        and not ENDS.search(link) and "{" not in link and len(link) <= 512):
+                    links.setdefault(who, []).append(link)
+    plans = []
+    for (who, target), found in sorted(links.items()):
+        spec = people.get(who) if who != "anonymous" else ("anonymous",)
+        if not spec or crawled[(who, target)] >= CRAWLED:
+            continue
+        fresh_links = [link for link in dict.fromkeys(found) if link not in asked.get((who, target), set())][:CRAWL]
+        if not fresh_links:
+            continue
+        number = len(plans)
+        chain, session, headers = [], None, {}
+        if spec[0] == "headers":
+            headers = spec[1]
+        elif spec[0] == "session":
+            if spec[1]["target"] != target:
+                continue
+            source, first = spec[1], spec[2]
+            whole = cut(source, [first])["cases"]
+            chain = renamed(whole, f"k{number}")
+            session = chain[[item["id"] for item in whole].index(first)]["session"]
+        base = {"target": target, "cases": chain}
+        cases = []
+        for index, link in enumerate(fresh_links):
+            case = {"id": f"k{number}-{index}", "path": link, "expect_status": SEEN, **({"session": session} if session else {}),
+                    **({"headers_env": headers} if headers else {})}
+            if accepted(base, cases + [case]):
+                cases.append(case)
+        if cases:
+            name = where / f"crawl-{number + 1:02}.json"
+            name.write_text(json.dumps({"target": target, "cases": chain + cases}, indent=1))
+            plans.append(str(name))
+    return plans, sum(len(json.loads(Path(name).read_text())["cases"]) for name in plans)
+
+
+def matrix_plans(out, where):
+    """Plans that send each write again as each other identity; (plans, writes, counts)."""
+    runs, people, pages, _ = gather(out)
     writes, seen, counts = [], set(), Counter()
     for plan, cases, rows, sent, tag in reversed(runs):
         order = [name for name, *_ in sent]
@@ -1378,6 +1463,12 @@ def main(argv):
         print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "crossed", "interpreter", "status")][:40],
                           **({"took_effect": effects[:80]} if effects else {})}, indent=1))
         return 0
+    if len(argv) == 4 and argv[1] == "--crawl":
+        where = Path(argv[3])
+        where.mkdir(parents=True, exist_ok=True)
+        plans, pages = crawl_plans(argv[2], where)
+        print(json.dumps({"plans": plans, "pages": pages}))
+        return 0 if plans else 2
     if len(argv) == 4 and argv[1] == "--matrix":
         where = Path(argv[3])
         where.mkdir(parents=True, exist_ok=True)
