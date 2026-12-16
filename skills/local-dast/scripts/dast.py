@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit
 import zipfile
 
 VERSION = "2.17.0"
@@ -58,7 +58,9 @@ RUN_SECONDS, REQUEST_SECONDS, INTERVAL = 60, 5, 0.5
 LABEL = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
 NAME = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
 # A taken value fills one path segment: no slash, no leading dot, nothing a URL reads as structure. Long enough for a JWT.
-TAKEN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~@-]{0,4095}\Z")  # @ for an address; it ends no path segment
+# A taken value is a token or an id: no space, quote, brace, backslash, percent, slash or question mark. The marks some
+# form tokens hold (sid:...,..., base64 with + and =) are encoded where the value goes into a path, so it fills one segment.
+TAKEN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~@:,+=!*$-]{0,4095}\Z")
 REFERENCE = re.compile(r"\{([^{}]*)\}")
 WHOLE = re.compile(r"\{([a-z][a-z0-9_]{0,31})\}\Z")  # a value that is one {name} and nothing else
 # Where a whole value may be a {name}. In the first two the taken value keeps its type; in the rest it is sent or compared as text.
@@ -285,7 +287,7 @@ def filled(case, values):
             # Inside a longer text a known name is filled and any other brace is the text's own: "dast-peer-{run}", "run task {task}".
             return REFERENCE.sub(lambda match: str(values[match.group(1)]) if match.group(1) in values else match.group(0), value)
         return shape(values[value[1:-1]]) if isinstance(value, str) and WHOLE.match(value) else value
-    case = dict(case, path=REFERENCE.sub(lambda match: str(values[match.group(1)]), case["path"]))
+    case = dict(case, path=REFERENCE.sub(lambda match: quote(str(values[match.group(1)]), safe="@-._~"), case["path"]))
     if "headers" in case:
         case["headers"] = {key: REFERENCE.sub(lambda match: str(values[match.group(1)]), value) for key, value in case["headers"].items()}
     for fields, shape in ((TYPED, lambda value: value), (TEXTUAL, str)):

@@ -28,8 +28,9 @@ def main():
         cookie = next((value for key, value in job["headers"].items() if key.lower() == "cookie"), "")
         context = browser.new_context(extra_http_headers=headers, ignore_https_errors=job["origin"].startswith("https://"))
         jar = [pair.strip().split("=", 1) for pair in cookie.split(";")]
-        if any(len(pair) == 2 and pair[0] for pair in jar):
-            context.add_cookies([{"name": name, "value": value, "url": origin} for name, value in (p for p in jar if len(p) == 2 and p[0])])
+        given = {name: value for name, value in (p for p in jar if len(p) == 2 and p[0])}
+        if given:
+            context.add_cookies([{"name": name, "value": value, "url": origin} for name, value in given.items()])
 
         def guard(route):
             url = route.request.url
@@ -69,7 +70,9 @@ def main():
     json.dump({"pages": visited,
                "dialogs": dialogs,
                "outside": sorted(outside),
-               "cookies": [{"name": c["name"], "httpOnly": c["httpOnly"], "secure": c["secure"], "sameSite": c["sameSite"]} for c in cookies],
+               # a cookie the probe put in itself carries the probe's flags, not the app's, until the app sets it again
+               "cookies": [{"name": c["name"], "httpOnly": c["httpOnly"], "secure": c["secure"], "sameSite": c["sameSite"]} for c in cookies
+                           if given.get(c["name"]) != c["value"]],
                "token_storage": [{"store": store, "key": key} for store, key, value in storage if value and TOKEN.search(value)]}, sys.stdout)
 
 

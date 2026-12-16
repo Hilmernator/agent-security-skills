@@ -304,6 +304,8 @@ class AttackProbeTest(unittest.TestCase):
                               "--out", self.out, "--seconds", "120", env={"DAST_PROBE_COOKIE": "csrf=t0; sid=first"})
         self.assertEqual(code, 0, summary)
         self.assertEqual([(row["path"], row["status"]) for row in summary["pages"]], [("/rotating", 200), ("/inside", 200)])
+        # the session cookie the probe put in is not reported as the app's; the token the app set, with its own flags, is
+        self.assertEqual([(c["name"], c["httpOnly"]) for c in summary["cookies"]], [("csrf", True)])
 
     def test_a_verifier_that_trusts_the_alg_and_a_common_key_is_named(self):
         code, summary = probe("jwt", self.origin, "--path", "/me", "--as", "user", "Authorization", "DAST_PROBE_JWT", "--out", self.out,

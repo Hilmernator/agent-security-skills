@@ -1191,6 +1191,12 @@ class DastTests(unittest.TestCase):
         self.assertEqual(rows["known-too"]["state"], "pass")  # another token, another name, another time: alike
         self.assertEqual((rows["unknown"]["state"], rows["unknown"]["differs"]), ("assertion-failed", ["failed", "Failed"]))
 
+    def test_a_form_token_with_colons_and_commas_is_taken_and_encoded_in_a_path(self):
+        self.assertTrue(dast.TAKEN.fullmatch("sid:5f1e2d3c4b5a,1765432100"))
+        self.assertFalse(any(dast.TAKEN.fullmatch(value) for value in ("a/b", "a?b", "../x", ":x", "a b", "a%2Fb")))
+        case = dast.filled({"id": "x", "path": "/r/{tok}?t={tok}", "form": {"__csrf_magic": "{tok}"}}, {"tok": "sid:ab,12"})
+        self.assertEqual((case["path"], case["form"]["__csrf_magic"]), ("/r/sid%3Aab%2C12?t=sid%3Aab%2C12", "sid:ab,12"))
+
     def test_a_body_take_that_backtracks_gives_up_instead_of_stopping_the_run(self):
         self.assertEqual(dast.body_match(r'name="csrf" value="([^"]+)"', '<input name="csrf" value="tok-1">'), "tok-1")
         self.assertIsNone(dast.body_match(r"x=(\d+)", "nothing here"))

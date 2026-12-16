@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: `take` accepts a value with `: , + = ! * $` (a form token such as `sid:…,…`), percent-encoded where it goes into a path; the browser probe no longer reports the flags of a cookie it put in itself as the app's.
 - local-dast: `peek.py` hides a value shaped like a token or a digest (32 or more hex, or mixed letters and digits, in a row) whatever its field is called; an access token listed under a field named for its hash was shown in clear.
 - local-dast: a `take` body pattern runs in a child process and gives up after five seconds, so a pattern that backtracks on a large answer no longer stops the run; `peek.py` shows where a redirect points (`location`: the path and query names on the app's own origin, or the other origin's host).
 - local-dast: `mutate.py --triage` no longer stops on a case whose `after` list is empty.
