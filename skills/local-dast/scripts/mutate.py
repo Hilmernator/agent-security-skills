@@ -12,7 +12,8 @@ back unescaped: each failed variant is a candidate. After the variants, each pla
 caught there, and a markup trace names the variant that left it (`<dast-m4-2-markup>`). The links those pages hold to the script or
 resource a write went to (an object's preview or other tabs) are read too, and right after each variant that writes a
 path, a template, markup or a command (`seen-<variant>-<n>`): a later variant of the same field overwrites what it stored. A value that is a URL is also sent as an address inside (the instance
-itself, `[::]`, a file, cloud metadata), and the answer must refuse it. Sign-ins are varied in a session of their own, so a failed variant does
+itself, also as `[::1]`, `[::ffff:127.0.0.1]` and one number, `[::]`, a file, cloud metadata), and the answer must refuse it;
+a host name or address in a field named for a host (a mail host, a proxy, a server) is sent as a host inside, its port kept. Sign-ins are varied in a session of their own, so a failed variant does
 not sign the run's identities out, and in the last plans (`sign_ins_from` names the first), since failed sign-ins count
 toward a lockout that would refuse the other plans' sign-ins. Deletes, races, witnesses and env-filled fields are left as they are.
 
@@ -131,7 +132,14 @@ URL = re.compile(r"[a-z][a-z0-9+.-]*://", re.I)
 # A value that is an address the server will call or open gets one the server must refuse to: itself, every address, a file,
 # a cloud's metadata. Accepted with success, the guard that should stand between a user's address and the inside is missing.
 INSIDE = {"loopback": "http://127.0.0.1:{port}/", "any": "http://[::]:{port}/", "file": "file:///etc/passwd",
-          "metadata": "http://169.254.169.254/latest/meta-data/"}
+          "metadata": "http://169.254.169.254/latest/meta-data/",
+          # the spellings of the inside a guard that compares text misses: IPv6 loopback, IPv4 mapped into IPv6, one number
+          "v6loop": "http://[::1]:{port}/", "mapped": "http://[::ffff:127.0.0.1]:{port}/", "decimal": "http://2130706433:{port}/"}
+# A field named for a host the server connects to (a mail host, a proxy, a server) whose value is a host name or address,
+# with or without a port: sent as a host inside, the port kept.
+HOST_KEY = re.compile(r"host|smtp|server|proxy|relay|endpoint|domain", re.I)
+HOSTLIKE = re.compile(r"(?:(?:[a-z0-9-]+\.)+[a-z]{2,}|localhost|\d{1,3}(?:\.\d{1,3}){3})(:\d{1,5})?\Z", re.I)
+HOSTS_INSIDE = {"loopback": "127.0.0.1", "v6loop": "[::1]", "metadata": "169.254.169.254"}
 # A write that saved an address inside is followed by the request that makes the app use it (test, sync, deliver, ...), so
 # that the fetch happens while the run looks: its answer must not hold the file or the metadata, and should answer as before.
 TRIGGER = re.compile(r"(re)?(test|ping|sync|deliver|fetch|import|check|preview|refresh|send|run|verify|validate|connect|probe|pull|mirror|trigger|health)", re.I)
@@ -392,6 +400,12 @@ def each_variant(plan, case, status, number):
                 varied.update({"id": f"m{number}-{count}-{kind}", "expect_status": REFUSALS, "forbid_text": SIGNS, "after": [case["id"]]})
                 yield varied
             yield from follow(plan, case, status, number, count, place, key, base, port)
+        elif isinstance(value, str) and place in ("form", "json", "query") and HOST_KEY.search(str(key)) and HOSTLIKE.match(value):
+            kept = HOSTLIKE.match(value).group(1) or ""
+            for kind, host in HOSTS_INSIDE.items():
+                varied = changed(base, place, key, host + kept)
+                varied.update({"id": f"m{number}-{count}-host{kind}", "expect_status": REFUSALS, "forbid_text": SIGNS, "after": [case["id"]]})
+                yield varied
     yield from headers_elsewhere(case, status, number, signs_in, base)
     if not signs_in:
         yield from hidden(case, status, number, base)

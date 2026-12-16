@@ -268,8 +268,8 @@ class MutateTests(unittest.TestCase):
         cases = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"]]
         varied = [case for case in cases if case["id"].startswith("m")]
         # the sign-in's user: eight kinds, a scheme and two headers of elsewhere; the query: eight; the id in the path: seven (no
-        # markup); the address: eight, a scheme and four addresses inside
-        self.assertEqual(len(varied), 11 + 8 + 7 + 13)
+        # markup); the address: eight, a scheme and seven addresses inside (three spellings of loopback among them)
+        self.assertEqual(len(varied), 11 + 8 + 7 + 16)
         self.assertIn("lamp'+(9871*13)+'\"+(9871*13)+\"", {unquote(case["path"].split("=", 1)[1]) for case in varied if case["id"].endswith("-concat") and case["path"].startswith("/search")})
         # The refused read is asked again where a router and its check can disagree, and none of those got through here.
         self.assertTrue([case for case in cases if case["id"].startswith("d") and case["path"] == "/items/7/"])
@@ -291,7 +291,7 @@ class MutateTests(unittest.TestCase):
         self.assertEqual(failed, {"quote", "concat", "sqltrue", "sqlfalse", "markup"})
         inside = {row["id"].rsplit("-", 1)[1] for row in reports if row["state"] == "assertion-failed"
                   and any(case["id"] == row["id"] and case["path"] == "/hooks" for case in varied)}
-        self.assertEqual(inside, {"loopback", "any", "file", "metadata"})  # the hook takes any address; the other kinds only had to not break it
+        self.assertEqual(inside, {"loopback", "any", "file", "metadata", "v6loop", "mapped", "decimal"})  # the hook takes any address; the other kinds only had to not break it
         # The triage puts what the app acted on first, and names only the markers it sent.
         ranked = {(row["case"].rsplit("-", 1)[1], row["signal"]) for row in mutate.triage(self.out / "mutated") if row["path"].startswith("/search")}
         self.assertEqual(ranked, {("markup", "acted"), ("quote", "interpreter"), ("concat", "interpreter"), ("sqltrue", "interpreter"), ("sqlfalse", "interpreter")})
@@ -553,6 +553,18 @@ class MutateTests(unittest.TestCase):
                           # a new card has a page of its own, not the one read back: the making cannot be judged there, and says so
                           ("/cards", "unjudged", ("the owner's own write did not show on the page read back",))})
         self.assertEqual(told["writes"], 4)  # the card's making, its edit, its rename and its delete
+
+    def test_an_address_is_sent_as_the_inside_in_every_spelling_and_a_host_field_as_a_host_inside(self):
+        plan = {"target": "http://127.0.0.1:8080", "cases": [
+            {"id": "in", "method": "POST", "path": "/login", "session": "s", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "mail", "method": "POST", "path": "/settings/mail", "session": "s", "form": {"smtp_host": "mail.example.test:25", "sender": "Reports team"}, "expect_status": [302]},
+            {"id": "hook", "method": "POST", "path": "/hooks", "session": "s", "json": {"url": "https://example.test/x"}, "expect_status": [201]}]}
+        sent = {case["id"]: case for case in mutate.each_variant(plan, plan["cases"][1], 302, 1)}
+        self.assertEqual({name: case["form"]["smtp_host"] for name, case in sent.items() if name.startswith("m1-0-host")},
+                         {"m1-0-hostloopback": "127.0.0.1:25", "m1-0-hostv6loop": "[::1]:25", "m1-0-hostmetadata": "169.254.169.254:25"})
+        self.assertFalse(any("-host" in name for name in sent if name.startswith("m1-1-")))  # a sender's name is no host
+        sent = {case["id"]: case["json"]["url"] for case in mutate.each_variant(plan, plan["cases"][2], 201, 2) if case["id"].startswith("m2-0-")}
+        self.assertTrue({"http://[::1]:8080/", "http://[::ffff:127.0.0.1]:8080/", "http://2130706433:8080/"} <= set(sent.values()), sent)
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):
