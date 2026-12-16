@@ -158,6 +158,11 @@ class Desk(Shop):
     title; a password change and a form sent to another origin, which a replay leaves alone."""
     def do_GET(self):
         url = urlsplit(self.path)
+        if url.path == "/doc" and "sid=bob" in self.headers.get("Cookie", ""):  # an object's edit page, and its preview tab
+            if "tab=preview" in url.query:
+                fmt = getattr(self.server, "fmt", "default")
+                return self.answer(200, "root:x:0:0:root:/root:/bin/sh" if fmt.endswith("etc/passwd") else "<p>preview</p>", [("Content-Type", "text/html")])
+            return self.answer(200, '<html><a href="doc?id=1&amp;tab=preview">Preview</a><a href="/logout">out</a></html>', [("Content-Type", "text/html")])
         if url.path == "/export" and "sid=bob" in self.headers.get("Cookie", ""):  # reads a file no form names
             asked = parse_qs(url.query).get("file", [""])[0]
             return self.answer(200, "root:x:0:0:root:/root:/bin/sh" if asked.endswith("etc/passwd") else "id,name")
@@ -172,6 +177,10 @@ class Desk(Shop):
         super().do_GET()
 
     def do_POST(self):
+        if self.path == "/doc" and "sid=bob" in self.headers.get("Cookie", ""):  # stores the file name the preview reads
+            sent = {key: values[0] for key, values in parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()).items()}
+            self.server.fmt = sent.get("fmt", "default")
+            return self.answer(303, "", [("Location", "/doc?id=1")])
         if self.path == "/desk" and "sid=bob" in self.headers.get("Cookie", ""):
             sent = {key: values[0] for key, values in parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode(), keep_blank_values=True).items()}
             if sent.get("csrf") in self.server.hooks and sent.get("kind") == "a" and sent.get("draft") == "" and sent.get("title"):
@@ -345,6 +354,28 @@ class MutateTests(unittest.TestCase):
         fields = {key for case in mutate.each_variant(plan, plan["cases"][2], 200, 2) for key, value in case.get("form", {}).items()
                   if value != plan["cases"][2]["form"][key]}
         self.assertEqual(fields, {"website"})  # a settings page's name fields are left alone
+
+    def test_what_a_write_stores_is_read_on_the_pages_its_object_links_to(self):
+        self.doCleanups()
+        self.setUp(Desk)
+        plan = {"target": self.target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "edit", "path": "/doc?id=1", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "save", "method": "POST", "path": "/doc", "session": "bob", "requires": ["sign-in"], "form": {"id": "1", "fmt": "default"}, "expect_status": [303]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        with patch("sys.stdout") as printed:
+            mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans")])
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        cases = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"]]
+        linked = {case["path"] for case in cases if case["id"].endswith("-link")}
+        self.assertEqual(linked, {"/doc?id=1&tab=preview"})  # the preview the edit page links to; not the sign-out
+        for name in told["plans"]:
+            with patch.object(dast, "INTERVAL", 0):
+                dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "mutated")
+        found = {row["case"]: row["signal"] for row in mutate.triage(self.out / "mutated")}
+        # read right after the variant that stored the path: at the end of the plan later variants had overwritten it
+        self.assertEqual({name: signal for name, signal in found.items() if name.startswith("seen-")}, {"seen-m2-1-path-0": "acted"})
 
     def test_a_value_stored_and_shown_on_another_page_is_caught_where_it_is_shown(self):
         plan = {"target": self.target, "cases": [

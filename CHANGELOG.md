@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: after a variant that writes a path, a template, markup or a command, `mutate.py` reads at once the pages that link to the resource it wrote (an object's preview or other tabs), and those pages again at the end. A stored file name read only by a report's preview was overwritten by later variants before any read.
 - local-dast: a taken value may hold `;` (a form token bound to the session and the address, `sid:…;ip:…`); it is encoded in a path as before.
 - local-dast: a replayed form sends what the page filled in as it is, and `mutate.py` leaves alone the name or address an identity signs in with where a write sends it again, and the name fields of a settings, profile or account page. A replayed profile form had renamed the test accounts, and every later sign-in failed.
 - local-dast: `probe.py browser` reads a page served under a CSP sandbox (an uploaded file), whose storage cannot be opened; it used to stop with a SecurityError.

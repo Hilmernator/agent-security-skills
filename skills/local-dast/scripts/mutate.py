@@ -9,7 +9,9 @@ value, an id in the path), one variant per kind below. A variant fails its asser
 an interpreter's or a stack trace's words, evaluates the arithmetic it was sent, returns a system file, or writes the markup
 back unescaped: each failed variant is a candidate. After the variants, each plan reads the pages of its run that worked again
 (`seen-…` cases), and none may hold a trace of them: a value stored and shown later, on another page or to another user, is
-caught there, and a markup trace names the variant that left it (`<dast-m4-2-markup>`). A value that is a URL is also sent as an address inside (the instance
+caught there, and a markup trace names the variant that left it (`<dast-m4-2-markup>`). The links those pages hold to the script or
+resource a write went to (an object's preview or other tabs) are read too, and right after each variant that writes a
+path, a template, markup or a command (`seen-<variant>-<n>`): a later variant of the same field overwrites what it stored. A value that is a URL is also sent as an address inside (the instance
 itself, `[::]`, a file, cloud metadata), and the answer must refuse it. Sign-ins are varied in a session of their own, so a failed variant does
 not sign the run's identities out, and in the last plans (`sign_ins_from` names the first), since failed sign-ins count
 toward a lockout that would refuse the other plans' sign-ins. Deletes, races, witnesses and env-filled fields are left as they are.
@@ -55,13 +57,14 @@ answer to one kind on five or more requests (the app's input filter, not the han
 """
 
 import base64
+import html
 from html.parser import HTMLParser
 import json
 import re
 import sys
 from collections import Counter
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, urlsplit
+from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dast  # noqa: E402  the runner beside this one: its plan checks and its cut of a plan to what a case needs
@@ -130,10 +133,15 @@ ENDS = re.compile(r"log_?out|sign_?out|password|passwd|two_factor|2fa|/delete\b|
 KEPT = {"id", "path", "method", "headers", "headers_env", "json", "json_env", "form", "form_env", "multipart", "session", "requires", "timeout"}
 
 
-def views(plan, report):
+HREF = re.compile(r"""href=["']([^"'#<>\s]{1,300})""", re.I)
+
+
+def views(plan, report, bodies=None):
     """Re-reads of the GETs of a run that answered with success, each page and identity once: after the variants, none may hold
-    a trace of them."""
-    cases, seen, out = {case["id"]: case for case in plan["cases"]}, set(), []
+    a trace of them. A page's links to the script or resource a write of the plan went to (an object's other tabs, its
+    preview, the list it shows in) are read too: what a write stored often shows only there."""
+    cases, seen, out, linked = {case["id"]: case for case in plan["cases"]}, set(), [], []
+    written = {case["path"].split("?")[0] for case in plan["cases"] if case.get("method", "GET") not in ("GET", "HEAD", "OPTIONS")}
     for row in report["cases"]:
         case = cases.get(row["id"])
         if (case and case.get("method", "GET") == "GET" and row.get("state") == "pass" and 200 <= row.get("status", 0) < 300
@@ -145,6 +153,18 @@ def views(plan, report):
                           "forbid_text": TRACES,
                           "requires": case.get("requires", []) + [case["id"]]})
             out.append(again)
+            for href in HREF.findall((bodies or {}).get(case["id"], "")):
+                link = urljoin(case["path"], html.unescape(href))
+                if link.startswith("/") and not link.startswith("//") and link.split("?")[0] in written and "{" not in link and not ENDS.search(link):
+                    linked.append((link, case, row["status"]))
+    for link, case, status in linked:
+        if (link, case.get("session")) in seen or len(out) >= 60:
+            continue
+        seen.add((link, case.get("session")))
+        again = {key: item for key, item in case.items() if key in KEPT}
+        again.update({"id": f"seen-{len(out)}-link", "path": link, "expect_status": sorted({200, status, 301, 302, 303, 307, 308, 400, 401, 403, 404}),
+                      "forbid_text": TRACES, "requires": case.get("requires", []) + [case["id"]]})
+        out.append(again)
     return out[:60]
 
 
@@ -154,6 +174,31 @@ VARIANT = re.compile(r"(?:[mdcxf]\d+-|seen-)")  # the cases this script wrote: v
 
 def fresh(out):
     return [report for report in coverage.reports(out) if report.stat().st_mtime > SINCE]
+
+
+# A write's value that a page reads later (a file name, a template, markup) shows only on that page, and only until the
+# next variant of the same field overwrites it: those pages are read right after each such variant, not only at the end.
+SECOND_ORDER = {"path", "expr", "concat", "markup", "cmd", "file", "tpl"}
+
+
+def reads_after(variant, pages):
+    """Reads of the pages linked to the resource a writing variant went to, right after it (`seen-<variant>-<n>`)."""
+    if variant.get("method", "GET") in ("GET", "HEAD", "OPTIONS") or variant["id"].rsplit("-", 1)[-1] not in SECOND_ORDER:
+        return []
+    own = variant["path"].split("?")[0]
+    linked = [page for page in pages if page["id"].endswith("-link") and page["path"].split("?")[0] == own][:3]
+    return [{**page, "id": f"seen-{variant['id']}-{n}"[:64], "after": [variant["id"]]} for n, page in enumerate(linked)]
+
+
+def html_bodies(report):
+    """The HTML answers of a run by case id, from its private HAR."""
+    har, bodies = report.parent / "private" / "traffic.har", {}
+    for entry in json.loads(har.read_text())["log"]["entries"] if har.is_file() else []:
+        content = entry["response"].get("content", {})
+        if "html" in content.get("mimeType", "") and content.get("text"):
+            text = content["text"]
+            bodies[entry.get("comment")] = base64.b64decode(text).decode("utf-8", "replace") if content.get("encoding") == "base64" else text
+    return bodies
 
 
 def worked(out):
@@ -166,7 +211,7 @@ def worked(out):
             continue
         plan, answers = json.loads(source.read_text()), json.loads(report.read_text())
         older = report.stat().st_mtime <= SINCE
-        cases, pages = {case["id"]: case for case in plan["cases"]}, None if older else views(json.loads(source.read_text()), answers)
+        cases, pages = {case["id"]: case for case in plan["cases"]}, None if older else views(json.loads(source.read_text()), answers, html_bodies(report))
         for row in answers["cases"]:
             case = cases.get(row["id"])
             if not case or VARIANT.match(row["id"]) or row.get("state") != "pass" or not (200 <= row.get("status", 0) < 400 or row.get("status") in (401, 403)):
@@ -936,17 +981,12 @@ def form_plans(out, where):
     """Plans that send the forms each identity was shown, one pass over every run under the out folder."""
     plans, pages, made, seen = [], 0, 0, set()
     for report in sorted(coverage.reports(out)):
-        source, har = report.parent / "private" / "plan.json", report.parent / "private" / "traffic.har"
-        if not source.is_file() or not har.is_file():
+        source = report.parent / "private" / "plan.json"
+        if not source.is_file():
             continue
         plan = json.loads(source.read_text())
         cases = {case["id"]: case for case in plan["cases"]}
-        bodies = {}
-        for entry in json.loads(har.read_text())["log"]["entries"]:
-            content = entry["response"].get("content", {})
-            if "html" in content.get("mimeType", "") and content.get("text"):
-                text = content["text"]
-                bodies[entry.get("comment")] = base64.b64decode(text).decode("utf-8", "replace") if content.get("encoding") == "base64" else text
+        bodies = html_bodies(report)
         chosen, extra = [], []
         for row in json.loads(report.read_text())["cases"]:
             case = cases.get(row["id"])
@@ -1089,6 +1129,7 @@ def main(argv):
                     chosen += [item for item in needs if item not in chosen]
                     if accepted(base, extra + [variant]):
                         extra.append(variant)
+                        extra += [read for read in reads_after(variant, pages) if accepted(base, extra + [read])]
                     else:
                         left += 1
             flush(plan, chosen, extra, pages)
