@@ -1166,9 +1166,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path, nargs="?")
     parser.add_argument("--check", action="store_true")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--zap-archive", type=Path)
-    group.add_argument("--http-only", action="store_true", help="Explicitly skip ZAP; result remains incomplete")
+    parser.add_argument("--zap-archive", type=Path)
+    parser.add_argument("--http-only", action="store_true", help="Explicitly skip ZAP, even when --zap-archive is given; result remains incomplete")
     parser.add_argument("--java", help="Absolute path to a Java 17+ executable")
     parser.add_argument("--allow-writes", action="store_true",
                         help="Send the plan's state-changing cases (POST, PUT, PATCH, DELETE; a JSON-RPC read needs no flag); only where data may be changed")
@@ -1194,6 +1193,8 @@ def main():
         return 0 if ready else 2
     if not args.plan or not (args.zap_archive or args.http_only):
         parser.error("Supply a plan and either --zap-archive or --http-only")
+    if args.http_only:
+        args.zap_archive = None
     if args.plan.stat().st_size > 256 * 1024:
         parser.error("Plan exceeds 256 KiB")
     plan = expanded(json.loads(args.plan.read_text()))
@@ -1244,6 +1245,8 @@ if __name__ == "__main__":
     except PlanError as error:
         print(json.dumps({"status": "incomplete", "error": str(error)}))
         sys.exit(2)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError, zipfile.BadZipFile):
-        print(json.dumps({"status": "incomplete", "error": "Invalid plan, archive or runtime. See the skill's setup and plan reference."}))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, zipfile.BadZipFile) as error:
+        # The runner's own messages name a field, a limit or a path the agent gave; none holds an answer's content.
+        said = "".join(c if c.isprintable() else " " for c in f"{type(error).__name__}: {error}")[:240]
+        print(json.dumps({"status": "incomplete", "error": f"Invalid plan, archive or runtime ({said}). See the skill's setup and plan reference."}))
         sys.exit(2)

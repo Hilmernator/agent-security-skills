@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: `dast.py` says why a plan, archive or runtime was refused (the error's kind and message), and `--http-only` may stand beside `--zap-archive`, which it then overrides.
 - local-dast: `mutate.py` writes a sign-in's variants into the last plans and names the first (`sign_ins_from`); before, failed sign-in variants among the others locked the account and refused the sign-ins of every plan after them.
 - local-dast: `take` accepts a value with `: , + = ! * $` (a form token such as `sid:…,…`), percent-encoded where it goes into a path; the browser probe no longer reports the flags of a cookie it put in itself as the app's.
 - local-dast: `peek.py` hides a value shaped like a token or a digest (32 or more hex, or mixed letters and digits, in a row) whatever its field is called; an access token listed under a field named for its hash was shown in clear.

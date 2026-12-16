@@ -1197,6 +1197,15 @@ class DastTests(unittest.TestCase):
         case = dast.filled({"id": "x", "path": "/r/{tok}?t={tok}", "form": {"__csrf_magic": "{tok}"}}, {"tok": "sid:ab,12"})
         self.assertEqual((case["path"], case["form"]["__csrf_magic"]), ("/r/sid%3Aab%2C12?t=sid%3Aab%2C12", "sid:ab,12"))
 
+    def test_the_runner_names_what_was_wrong_and_http_only_overrides_an_archive(self):
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        done = subprocess.run([sys.executable, str(SCRIPT), str(where / "no-such-plan.json"), "--zap-archive", str(where / "zap.zip"), "--http-only"],
+                              capture_output=True, text=True)
+        said = json.loads(done.stdout)
+        self.assertEqual((done.returncode, said["status"]), (2, "incomplete"))
+        self.assertIn("FileNotFoundError", said["error"])  # the reason, not only that something was wrong; and no usage error for the two flags
+
     def test_a_body_take_that_backtracks_gives_up_instead_of_stopping_the_run(self):
         self.assertEqual(dast.body_match(r'name="csrf" value="([^"]+)"', '<input name="csrf" value="tok-1">'), "tok-1")
         self.assertIsNone(dast.body_match(r"x=(\d+)", "nothing here"))
