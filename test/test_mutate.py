@@ -157,7 +157,11 @@ class Desk(Shop):
     """A page of forms: one that saves a note only with the page's fresh token, an empty draft field, a select's value and a
     title; a password change and a form sent to another origin, which a replay leaves alone."""
     def do_GET(self):
-        if urlsplit(self.path).path == "/desk" and "sid=bob" in self.headers.get("Cookie", ""):
+        url = urlsplit(self.path)
+        if url.path == "/export" and "sid=bob" in self.headers.get("Cookie", ""):  # reads a file no form names
+            asked = parse_qs(url.query).get("file", [""])[0]
+            return self.answer(200, "root:x:0:0:root:/root:/bin/sh" if asked.endswith("etc/passwd") else "id,name")
+        if url.path == "/desk" and "sid=bob" in self.headers.get("Cookie", ""):
             token = f"tok{len(self.server.hooks)}x{threading.get_ident() % 1000}"
             self.server.hooks.append(token)
             return self.answer(200, '<html><form method="post" action="/desk"><input type="hidden" name="csrf" value="' + token + '">'
@@ -284,6 +288,26 @@ class MutateTests(unittest.TestCase):
         told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
         varied = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"] if case["id"].startswith("m")]
         self.assertTrue([case for case in varied if case.get("form", {}).get("title", "").startswith("dast-") is False and case["path"] == "/desk"])
+
+    def test_a_request_that_reads_or_sends_is_asked_with_the_names_no_form_shows(self):
+        self.doCleanups()
+        self.setUp(Desk)
+        plan = {"target": self.target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "export", "path": "/export?id=1", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "search", "path": "/search?q=lamp", "session": "bob", "requires": ["sign-in"], "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        with patch("sys.stdout") as printed:
+            mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans")])
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        named = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"] if "-n-" in case["id"]]
+        self.assertEqual({case["path"].split("?")[0] for case in named}, {"/export"})  # a search reads and sends nothing
+        for name in told["plans"]:
+            with patch.object(dast, "INTERVAL", 0):
+                dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "mutated")
+        found = {row["case"]: row["signal"] for row in mutate.triage(self.out / "mutated")}
+        self.assertEqual({name.rsplit("-", 1)[1] for name, signal in found.items() if "-n-" in name and signal == "acted"}, {"file"}, found)
 
     def test_a_value_stored_and_shown_on_another_page_is_caught_where_it_is_shown(self):
         plan = {"target": self.target, "cases": [

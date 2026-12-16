@@ -17,7 +17,9 @@ toward a lockout that would refuse the other plans' sign-ins. Deletes, races, wi
 A request that was refused (401 or 403) is asked again where a router and its check can disagree (a trailing slash, `;x`,
 `/./`, the case of a letter, an encoded character) and with the mode selectors the app reads elsewhere (`service=`,
 `action=`); a success is a bypass. A redirect or a sign-in is sent with a Referer and a forwarded host of elsewhere, and
-must not redirect there. A text field also gets `javascript:` and `data:` links, which a page read again must not render. A
+must not redirect there. A request whose path says it sends, fetches, renders or reads something is sent again
+with the parameter names no form shows, a group at a time (`m…-n-file`, `-url`, `-tpl`, `-next`): the answer must not
+hold the file or the computed number, nor redirect elsewhere. A text field also gets `javascript:` and `data:` links, which a page read again must not render. A
 field that carries JSON as text is varied inside. Each value also gets a condition that holds and one that does not
 (`7 AND 1=1`, `7 AND 1=2`): --triage names the parameter whose true condition was answered as the original and whose false
 one otherwise. A write whose value is an address is sent again with each address inside, and then the plan's request that
@@ -304,6 +306,8 @@ def each_variant(plan, case, status, number):
                 yield varied
             yield from follow(plan, case, status, number, count, place, key, base, port)
     yield from headers_elsewhere(case, status, number, signs_in, base)
+    if not signs_in:
+        yield from hidden(case, status, number, base)
 
 
 def triggers(plan, case):
@@ -341,6 +345,42 @@ def follow(plan, case, status, number, count, place, key, base, port):
             fire.update({"id": f"{tag}-fire{turn}", "expect_status": other["expect_status"], "forbid_text": SIGNS + FETCHED,
                          "requires": [item for item in other.get("requires", []) if item != case["id"]] + [tag], "_needs": [other["id"], *other.get("requires", [])]})
             yield fire
+
+
+# A request whose path says it sends, fetches, renders or reads something may take a parameter no form shows (the mail host,
+# the template, the file, where to go next). Each group of common names is sent at once, with a value the answer shows the
+# effect of; an app that ignores names it does not know answers as before.
+OUTWARD = re.compile(r"(re)?(render|report|export|download|view|template|mail|email|file|image|print|pdf|attach|proxy|feed|avatar|thumb|"
+                     r"convert|confirm|notif|share|invite|include|load|open|show|page)", re.I)
+HIDDEN = {
+    "file": (["file", "fileName", "filename", "path", "include", "doc", "document", "page", "src"], "../../../../../../../../../../etc/passwd"),
+    "url": (["url", "uri", "link", "callback", "webhook", "endpoint", "feed", "image", "imageUrl", "source"], "file:///etc/passwd"),
+    "tpl": (["template", "tpl", "view", "layout", "theme", "format", "screen"], "{{9871*13}}${9871*13}#{9871*13}"),
+    "next": (["next", "redirect", "redirect_uri", "return", "returnTo", "returnUrl", "goto", "continue", "dest", "target"], f"https://{ELSEWHERE}/"),
+}
+
+
+def hidden(case, status, number, base):
+    """The request again with the parameter names no form showed, one group of names per variant (`m…-n-<group>`)."""
+    words = re.split(r"[/_.-]+", re.sub(r"\{[^{}]*\}", "/", case["path"].split("?")[0]))
+    if not any(OUTWARD.match(word) or TRIGGER.match(word) for word in words if word):
+        return
+    for group, (names, value) in HIDDEN.items():
+        varied = json.loads(json.dumps(base))
+        known = set(dict(parse_qsl(urlsplit(varied["path"]).query))) | set(varied.get("form", {})) | set(varied.get("json", {}) if isinstance(varied.get("json"), dict) else [])
+        added = {name: value for name in names if name not in known}
+        if "form" in varied:
+            varied["form"].update(added)
+        elif isinstance(varied.get("json"), dict):
+            varied["json"].update(added)
+        else:
+            path, _, query = varied["path"].partition("?")
+            varied["path"] = path + "?" + "&".join(([query] if query else []) + [f"{name}={quote(item, safe='')}" for name, item in added.items()])
+        words_of = [PRODUCT, *SIGNS] if group == "tpl" else SIGNS
+        varied.update({"id": f"m{number}-n-{group}", "expect_status": sorted({status, 200, *NOT_SUCCESS}), "forbid_text": words_of, "after": [case["id"]]})
+        if group == "next":
+            varied["forbid_headers"] = {"Location": ELSEWHERE}
+        yield varied
 
 
 def headers_elsewhere(case, status, number, signs_in, base):
@@ -739,7 +779,7 @@ def triage(out):
         rows += booleans(cases, answers)
         for row in json.loads(report.read_text())["cases"]:
             name = row["id"]
-            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h)-[a-z]+\Z|[dc]\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z", name):
+            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h|n)-[a-z]+\Z|[dc]\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z", name):
                 continue
             body = bodies.get(name, "")
             marks = ([mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
@@ -756,7 +796,7 @@ def triage(out):
                          "signal": ("acted" if 200 <= (row.get("status") or 0) < 300 else "status") if name[0] in "dc"
                          else ("crossed" if 200 <= (row.get("status") or 0) < 300 and not refused_in_body(body) and not ignored(name, case, answers)
                                else "status") if name.startswith("x")
-                         else "acted" if marks or "-h-" in name else "interpreter" if words else "status", "markers": marks + words,
+                         else "acted" if marks or "-h-" in name or "-n-" in name else "interpreter" if words else "status", "markers": marks + words,
                          **({"variant_of": case["after"][0]} if case.get("after") else {})})
     by_parameter = {}
     for row in rows:
