@@ -5,9 +5,10 @@
 
 One command for what mutate.py does in steps, so that none of them is left out:
   1. `mutate.py --forms`: each form the runs' pages showed, sent by the identity that saw it;
-  2. `mutate.py`: each parameter of every request that worked, with every kind of value, and the refusals asked again;
-  3. `mutate.py --newer-than`: what the first pass mended or opened, varied in turn;
-  4. `mutate.py --triage`: the failed variants, strongest first.
+  2. `mutate.py --matrix`: each write that worked, sent again as every other identity, judged by what the owner reads back;
+  3. `mutate.py`: each parameter of every request that worked, with every kind of value, and the refusals asked again;
+  4. `mutate.py --newer-than`: what the first pass mended or opened, varied in turn;
+  5. `mutate.py --triage`: the failed variants, strongest first.
 Each plan runs with `dast.py --allow-writes --out <out folder>` and the options given. The plans are written into
 <out folder>/deepen/, and deepen.json there lists the plans that ran, so a stopped command goes on where it stopped: it
 stops by itself after --minutes (8), below a shell's usual time limit. Prints {"done": true|false, "steps": {...},
@@ -73,6 +74,7 @@ def main(argv):
         return True
 
     steps = [("forms", lambda: mutate("--forms", out, where / "forms")),
+             ("matrix", lambda: mutate("--matrix", out, where / "matrix")),
              ("vary", lambda: mutate(out, where / "vary", "--max", most)),
              ("again", lambda: mutate(out, where / "again", "--max", most, "--newer-than", state_file))]
     for name, make in steps:

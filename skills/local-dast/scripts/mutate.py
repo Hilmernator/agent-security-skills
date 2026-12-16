@@ -49,6 +49,19 @@ Sign-in, sign-out and password forms and forms sent elsewhere are left alone; an
 whose value a later request cannot carry is left out. Writes forms-01.json, ...; prints {"plans": [...], "pages": N,
 "forms": N}. A form that works is varied by the next plain pass like any other request.
 
+    mutate.py --matrix <out folder> <plans folder>
+
+Each write an identity made that worked, sent again as every other identity the runs signed in as (5 at most, without a
+sign-in among them), each with a marker of its own (`mx<n><letter>`) in a field a page of the owner's showed after the
+write; the owner then reads that page (`w<n>-<letter>-r`), which must not hold the marker. A form token the write carries
+is taken from a page of the other identity's own. A delete of an object the plan made is sent by each other identity on a
+fresh object, and the owner's read of it must still answer 200. The owner's own write with a marker comes last
+(`w<n>-a-r`): when the owner's page does not show it, nothing was judged. A redirect or a 200 that refuses decides
+nothing; what the owner reads back does. Writes whose path names settings, members, roles, keys, hooks, access or a
+delete go first, 150 at most. Prints {"plans": [...], "writes": N, "left_out": {reason: N}}; --triage marks a marker the
+owner read back, or a delete that took, `crossed` "as <identity>", and a write the owner's own page did not show
+`unjudged`.
+
     mutate.py --triage <out folder>
 
 After the plans have run: the failed variants and re-reads, strongest first (acted, interpreter, status), with the markers
@@ -169,7 +182,7 @@ def views(plan, report, bodies=None):
 
 
 SINCE = 0.0  # --newer-than: only the runs made after this time are varied; ids and values are still read from every run
-VARIANT = re.compile(r"(?:[mdcxf]\d+-|seen-)")  # the cases this script wrote: varied once, never again
+VARIANT = re.compile(r"(?:[mdcxfw]\d+-|seen-|mx\d+[b-h]-)")  # the cases this script wrote: varied once, never again
 
 
 def fresh(out):
@@ -851,8 +864,32 @@ def triage(out):
         plan = report.parent / "private" / "plan.json"
         cases = {case["id"]: case for case in json.loads(plan.read_text())["cases"]} if plan.is_file() else {}
         rows += booleans(cases, answers)
-        for row in json.loads(report.read_text())["cases"]:
+        report_rows = json.loads(report.read_text())["cases"]
+        # The write matrix: a marker of another identity on the owner's page read back, or the owner's object gone after its
+        # delete, is one row per write and identity; a write none of whose pages showed the owner's own marker is unjudged.
+        controls, reported = {}, set()
+        for row in report_rows:
+            judged = re.fullmatch(r"(w\d+)-([a-h])-r\d*", row["id"])
+            if not judged:
+                continue
+            write = cases.get(f"{judged.group(1)}-{judged.group(2)}", {})
+            if judged.group(2) == "a":
+                controls.setdefault(judged.group(1), []).append(row.get("state") != "pass")
+            elif row.get("state") == "assertion-failed" and judged.group(0).rsplit("-", 1)[0] not in reported:
+                reported.add(judged.group(0).rsplit("-", 1)[0])
+                who = re.sub(r"\Amx\d+[b-h]-", "", write.get("session", "")) or "+".join(
+                    sorted(value for key, value in write.get("headers_env", {}).items() if key.lower() in AUTH)) or "anonymous"
+                rows.append({"case": row["id"], "method": write.get("method", "GET"), "path": write.get("path", "")[:120], "status": row.get("status"),
+                             "signal": "crossed", "markers": [f"as {who}"], "variant_of": write.get("id", "")})
+        for number, failed in controls.items():
+            if failed and all(failed):
+                write = cases.get(f"{number}-a", {})
+                rows.append({"case": f"{number}-a-r", "method": write.get("method", "GET"), "path": write.get("path", "")[:120], "status": None,
+                             "signal": "unjudged", "markers": ["the owner's own write did not show on the page read back"], "variant_of": write.get("id", "")})
+        for row in report_rows:
             name = row["id"]
+            if re.fullmatch(r"w\d+-[a-h]-r\d*", name):
+                continue
             if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h|n)-[a-z]+\Z|[dc]\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z", name):
                 continue
             body = bodies.get(name, "")
@@ -888,7 +925,7 @@ def triage(out):
     for row in rows:
         if re.match(r"m\d+-\d+-[a-z]+\Z", row["case"]) and row["signal"] != "acted" and len(spread[(row["case"].rsplit("-", 1)[1], row["status"], tuple(row["markers"]))]) >= 5:
             row["signal"] = "app-wide answer"
-    rank = {"acted": 0, "crossed": 1, "interpreter": 2, "status": 3, "app-wide answer": 4, "breaks on any change": 5}
+    rank = {"acted": 0, "crossed": 1, "interpreter": 2, "status": 3, "app-wide answer": 4, "breaks on any change": 5, "unjudged": 6}
     return sorted(rows, key=lambda row: (rank[row["signal"]], row["case"]))
 
 
@@ -1019,12 +1056,273 @@ def write_forms(where, whole, extra):
     return str(name)
 
 
+# The write matrix. Each write an identity made that worked is sent again by every other identity the runs signed in as, and
+# without a sign-in, each with a marker of its own in a field the owner's page showed, and the owner then reads that page:
+# the marker there means the other identity's write changed the owner's object. A redirect or a 200 that refused says
+# nothing; what the owner reads back decides. A delete of an object the plan made is judged by the owner's read of it, which
+# must still answer 200. The owner's own write with a marker of its own comes last: when the owner's page does not show it,
+# the read-back proves nothing and the write is counted as unjudged.
+AUTH = ("authorization", "cookie", "x-api-key", "private-token")
+CSRF = re.compile(r"csrf|xsrf|token|authenticity|nonce|verif", re.I)
+DELETES = re.compile(r"/(?:delete|remove|destroy)\b", re.I)
+SKIP = re.compile(r"(?:[mdcxfrw]\d+-|seen-|mx\d+-)")
+OTHERS = 5  # identities a write is sent again as, anonymous included
+MATRIX = 150  # writes, those whose path names settings, members, roles, keys and the like first
+WEIGHTY = re.compile(r"setting|admin|permission|role|member|collaborat|team|token|key|hook|protect|grant|access|owner|transfer|visib|share|delete|remove", re.I)
+ANY_STATUS = sorted({200, 201, 202, 204, 301, 302, 303, 307, 308, *REFUSALS, 500, 502, 503})
+
+
+def entries_of(report):
+    """(case id, method, status, headers, text, path sent) of a run's HAR, in the order sent."""
+    har = report.parent / "private" / "traffic.har"
+    for entry in json.loads(har.read_text())["log"]["entries"] if har.is_file() else []:
+        content = entry["response"].get("content", {})
+        text = content.get("text", "")
+        if content.get("encoding") == "base64":
+            text = base64.b64decode(text).decode("utf-8", "replace")
+        yield (entry.get("comment"), entry["request"]["method"], entry["response"].get("status"), entry["response"].get("headers", []), text,
+               urlsplit(entry["request"]["url"]).path)
+
+
+def renamed(cases, prefix):
+    """Cases taken from another plan under ids, sessions and taken names of their own, so they sit beside a plan's own."""
+    slots = {name for case in cases for name in case.get("take", {})}
+    ids = {case["id"]: f"{prefix}-{case['id']}"[:64].rstrip("-") for case in cases}
+    text = json.dumps(cases)
+    for name in sorted(slots, key=len, reverse=True):
+        text = text.replace("{" + name + "}", "{" + f"{prefix.replace('-', '_')}_{name}"[:32] + "}")
+    out = []
+    for case in json.loads(text):
+        case["id"] = ids[case["id"]]
+        if "session" in case:
+            case["session"] = f"{prefix}-{case['session']}"[:64]
+        if "take" in case:
+            case["take"] = {f"{prefix.replace('-', '_')}_{name}"[:32]: where for name, where in case["take"].items()}
+        for field in ("requires", "after"):
+            if field in case:
+                case[field] = [ids.get(name, name) for name in case[field]]
+        for field in ("same_as", "like"):
+            if field in case:
+                case[field] = ids.get(case[field], case[field])
+        out.append(case)
+    return out
+
+
+READS_BACK = 3  # pages the owner reads back after each other identity's write
+TEXTY = re.compile(r"name|title|desc|body|content|comment|note|label|summary|message|text|subject|display|website|location|bio|about", re.I)
+MAKES = re.compile(r"/(?:create|add|new|delete|remove|insert|make|upload|import)[^/]*\Z", re.I)
+VERBS = re.compile(r"/(?:edit|update|save|settings|rename|change)\Z", re.I)
+
+
+def located(case, entry):
+    """Where a write redirected, with the values its path took written as the names it took them by."""
+    _, _, status, headers, _, path = entry
+    where = next((value for key, value in headers if key.lower() == "location"), "") if 300 <= (status or 0) < 400 else ""
+    where = urlsplit(where).path if where else ""
+    template = case["path"].split("?")[0].split("/")
+    if not where or len(template) != len(path.split("/")):
+        return where or None
+    names = {value: part for part, value in zip(template, path.split("/")) if dast.WHOLE.match(part) and value}
+    return "/".join(names.get(part, part) for part in where.split("/"))
+
+
+def as_identity(case, session, headers):
+    """The case as another identity asks it: its own credentials, or none."""
+    varied = {key: item for key, item in case.items() if key in KEPT and key != "session"}
+    plain = {key: item for key, item in varied.pop("headers", {}).items() if key.lower() not in AUTH and key.lower() not in {name.lower() for name in headers}}
+    if plain:
+        varied["headers"] = plain
+    rest = {key: item for key, item in varied.pop("headers_env", {}).items() if key.lower() not in AUTH}
+    if rest or headers:
+        varied["headers_env"] = {**rest, **headers}
+    if session:
+        varied["session"] = session
+    return varied
+
+
+def marked(case, place, key, template, marker):
+    """The case with its shown field carrying the marker."""
+    value = template.replace("{run}", marker + "{run}") if "{run}" in template else template + marker + "{run}"
+    return changed(case, place, key, value)
+
+
+def matrix_plans(out, where):
+    """Plans that send each write again as each other identity; (plans, writes, counts)."""
+    runs, people, pages = [], {}, {}
+    for report in sorted(coverage.reports(out), key=lambda path: path.stat().st_mtime):
+        source = report.parent / "private" / "plan.json"
+        if not source.is_file():
+            continue
+        plan, told = json.loads(source.read_text()), json.loads(report.read_text())
+        cases, rows = {case["id"]: case for case in plan["cases"]}, {row["id"]: row for row in told["cases"]}
+        sent = list(entries_of(report))
+        runs.append((plan, cases, rows, sent, told.get("run_tag", "")))
+        # An identity another write may be sent as: a credential a case carried, or a session whose sign-in was followed by a
+        # page that answered 200 (a sign-in a plan expected to fail leaves nothing after it).
+        first, used = {}, set()
+        for case in plan["cases"]:
+            if "session" in case and case["session"] not in first:
+                first[case["session"]] = case["id"]
+            elif ("session" in case and case.get("method", "GET") == "GET" and rows.get(case["id"], {}).get("state") == "pass"
+                  and rows[case["id"]].get("status") == 200):
+                used.add(case["session"])
+        for case in plan["cases"]:
+            if SKIP.match(case["id"]) or rows.get(case["id"], {}).get("state") != "pass":
+                continue
+            who = identity(plan, case)
+            own = {key: item for key, item in case.get("headers_env", {}).items() if key.lower() in AUTH}
+            if who in people or who == "anonymous":
+                continue
+            if own:
+                people[who] = ("headers", own)
+            elif case.get("session") in used and first.get(case["session"]) == case["id"]:
+                people[who] = ("session", plan, case["id"])
+        for name, method, status, _, text, _ in sent:
+            case = cases.get(name)
+            if case and method == "GET" and status == 200 and "{" not in case["path"] and not SKIP.match(name):
+                pages.setdefault(identity(plan, case), []).append((case["path"], text))
+    people = {who: spec for who, spec in people.items() if spec}
+    writes, seen, counts = [], set(), Counter()
+    for plan, cases, rows, sent, tag in reversed(runs):
+        order = [name for name, *_ in sent]
+        made = {name for case in plan["cases"] if case.get("method", "GET") != "GET" for name in case.get("take", {})}
+        for name, method, status, headers, _, _ in sent:
+            case, row = cases.get(name), rows.get(name, {})
+            if (not case or method == "GET" or SKIP.match(name) or row.get("state") != "pass" or not 200 <= (status or 0) < 400
+                    or {"witness", "parallel", "session_token", "multipart"} & case.keys() or signs_in(plan, case)):
+                continue
+            removes = method == "DELETE" or bool(DELETES.search(case["path"]))
+            if not removes and ENDS.search(case["path"]):
+                continue
+            shape = (method, re.sub(r"/[0-9]+(?=/|$)|\{[a-z][a-z0-9_]*\}", "/x", case["path"].split("?")[0]),
+                     tuple(sorted(case.get("form", {}))), tuple(sorted(case.get("json", {}) if isinstance(case.get("json"), dict) else [])))
+            if shape in seen:
+                continue
+            seen.add(shape)
+            owner = identity(plan, case)
+            if removes:
+                target = case["path"].split("?")[0] if method == "DELETE" else DELETES.split(case["path"].split("?")[0])[0]
+                if not made & set(dast.REFERENCE.findall(target)) or target.count("/") < 2:
+                    counts["delete of an object the plan did not make"] += 1
+                    continue
+                read = {key: item for key, item in case.items() if key in ("session", "headers", "headers_env")}
+                writes.append((plan, case, owner, [{**read, "id": "back-0", "path": target}], []))
+                continue
+            later = [(cases[other], text) for other, other_method, other_status, _, text, _ in sent[order.index(name) + 1:]
+                     if other in cases and other_method == "GET" and other_status == 200 and identity(plan, cases[other]) == owner]
+            fields, pages_back = [], []
+            for place, key, value in parameters(case):
+                if not isinstance(value, str) or place == "nested" or (isinstance(key, str) and CSRF.search(key)):
+                    continue
+                shown = value.replace("{run}", tag)
+                if len(shown) < 5 or "{" in shown or not re.search(r"[A-Za-z]", shown):
+                    continue
+                page = next((page for page, text in later if shown in text or html.escape(shown) in text), None)
+                if page and not pages_back:
+                    fields, pages_back = [(place, key, value)], [page]
+                elif "{run}" in value or TEXTY.search(str(key)):
+                    fields.append((place, key, value))
+            # Where the write's value is not seen in the run, the pages it most likely shows on: the page its form and token
+            # came from (a settings form shows what it saved), the object's own path, and where the write redirected. The
+            # owner's own marked write decides whether one of them shows it; a page that does not judges nothing.
+            if fields and len(pages_back) < READS_BACK:
+                own = {key: item for key, item in case.items() if key in ("session", "headers", "headers_env")}
+                slots = dast.REFERENCE.findall(json.dumps({key: case.get(key) for key in ("form", "json", "headers")}))
+                guesses = [item["path"] for item in plan["cases"] if item.get("method", "GET") == "GET" and set(item.get("take", {})) & set(slots)]
+                path = case["path"].split("?")[0]
+                # a form page posts to itself: its own path read is the page, unless the path's last word makes or removes something
+                guesses += [path if not MAKES.search(path) else None, VERBS.sub("", path) if VERBS.search(path) else None, located(case, sent[order.index(name)])]
+                for guess in guesses:
+                    if guess and guess.startswith("/") and guess not in [item["path"] for item in pages_back] and len(pages_back) < READS_BACK:
+                        pages_back.append({**own, "id": f"back-{len(pages_back)}", "path": guess})
+            if not fields or not pages_back:
+                counts["write with no field or page to read it back on"] += 1
+                continue
+            writes.append((plan, case, owner, pages_back, fields))
+    writes.sort(key=lambda item: not WEIGHTY.search(item[1]["path"]))
+    counts["left out past the cap"] += max(0, len(writes) - MATRIX)
+    writes = writes[:MATRIX]
+    plans = []
+
+    def save(cases):
+        name = where / f"matrix-{len(plans) + 1:02}.json"
+        name.write_text(json.dumps({**{key: item for key, item in base_of.items() if key != "cases"}, "cases": cases}, indent=1))
+        plans.append(str(name))
+
+    for number, (plan, case, owner, back, fields) in enumerate(writes):
+        others = [who for who in sorted(people) if who != owner][:OTHERS - 1] + ["anonymous"]
+        recorded = [page["id"] for page in back if page["id"] in {item["id"] for item in plan["cases"]}] if fields else []
+        base_of = cut(plan, [case["id"], *recorded])
+        if not fields:  # the owner's own delete stays out: the object must be there when the other identity asks
+            base_of["cases"] = [item for item in base_of["cases"] if item["id"] != case["id"]]
+        groups = [others] if fields else [[who] for who in others]
+
+        def reads(suffix, after, check):
+            return [{**{key: item for key, item in page.items() if key in KEPT}, "id": f"w{number}-{suffix}{k}", "after": [after], **check}
+                    for k, page in enumerate(back)]
+
+        for group in groups:
+            cases = list(base_of["cases"])
+            if not fields:
+                cases.append({**{key: item for key, item in back[0].items() if key in KEPT}, "id": f"w{number}-r0", "expect_status": [200],
+                              **({"requires": case["requires"][:1]} if case.get("requires") else {})})
+            for letter, who in zip("bcdefgh", group):
+                session, headers = None, {}
+                if who != "anonymous":
+                    spec = people[who]
+                    if spec[0] == "headers":
+                        headers = spec[1]
+                    else:
+                        _, source, first = spec
+                        chain = renamed(cut(source, [first])["cases"], f"mx{number}{letter}")
+                        cases += chain
+                        session = chain[[item["id"] for item in cut(source, [first])["cases"]].index(first)]["session"]
+                varied = as_identity(case, session, headers)
+                text = json.dumps(varied)
+                for slot in sorted({name for key, item in list(varied.get("form", {}).items()) + list(varied.get("headers", {}).items())
+                                    if CSRF.search(key) for name in dast.REFERENCE.findall(str(item))}):
+                    taker = next((item for item in plan["cases"] if slot in item.get("take", {})), None)
+                    where_from = (taker or {}).get("take", {}).get(slot, {})
+                    if who == "anonymous" or not isinstance(where_from, dict) or "body" not in where_from:
+                        continue
+                    path = next((path for path, body in pages.get(who, []) if re.search(where_from["body"], body)), taker["path"])
+                    mine = f"t{number}{letter}_{slot}"[:32]
+                    cases.append({"id": f"w{number}-{letter}-t-{slot}"[:64], "path": path, "session": session, "take": {mine: where_from}, "expect_status": [200]})
+                    text = text.replace("{" + slot + "}", "{" + mine + "}")
+                varied = json.loads(text)
+                for field in fields:
+                    varied = marked(varied, *field, f"mx{number}{letter}")
+                cases.append({**varied, "id": f"w{number}-{letter}", "expect_status": ANY_STATUS, "after": [cases[-1]["id"]]})
+                if fields:
+                    cases += reads(f"{letter}-r", f"w{number}-{letter}", {"expect_status": ANY_STATUS, "forbid_text": [f"mx{number}{letter}{{run}}"]})
+                else:
+                    cases += [{**read, "requires": [f"w{number}-r0"], "expect_status": [200]} for read in reads(f"{letter}-r", f"w{number}-{letter}", {})]
+            if fields:
+                own = {key: item for key, item in case.items() if key in KEPT}
+                for field in fields:
+                    own = marked(own, *field, f"mx{number}a")
+                cases.append({**own, "id": f"w{number}-a", "expect_status": ANY_STATUS, "after": [cases[-1]["id"]]})
+                cases += reads("a-r", f"w{number}-a", {"expect_status": ANY_STATUS, "expect_text": [f"mx{number}a{{run}}"]})
+            cases = [{key: item for key, item in item.items() if item is not None} for item in cases]
+            if accepted({**{key: item for key, item in base_of.items() if key != "cases"}, "cases": []}, cases):
+                save(cases)
+            else:
+                counts["plan the runner refused"] += 1
+    return plans, len(writes), dict(counts)
+
+
 def main(argv):
     if len(argv) == 3 and argv[1] == "--triage":
         found = triage(argv[2])
-        counts = {signal: sum(row["signal"] == signal for row in found) for signal in ("acted", "crossed", "interpreter", "status", "app-wide answer", "breaks on any change")}
+        counts = {signal: sum(row["signal"] == signal for row in found) for signal in ("acted", "crossed", "interpreter", "status", "app-wide answer", "breaks on any change", "unjudged")}
         print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "crossed", "interpreter", "status")][:40]}, indent=1))
         return 0
+    if len(argv) == 4 and argv[1] == "--matrix":
+        where = Path(argv[3])
+        where.mkdir(parents=True, exist_ok=True)
+        plans, writes, counts = matrix_plans(argv[2], where)
+        print(json.dumps({"plans": plans, "writes": writes, **({"left_out": counts} if counts else {})}))
+        return 0 if plans else 2
     if len(argv) == 4 and argv[1] == "--forms":
         where = Path(argv[3])
         where.mkdir(parents=True, exist_ok=True)

@@ -190,10 +190,55 @@ class Desk(Shop):
         super().do_POST()
 
 
+class Board(Shop):
+    """Cards each user makes, shown to the owner only, with a form token of the session on every page. Anyone signed in may
+    edit or delete any card (no owner check); a rename checks the owner and refuses with a redirect, as a form app does."""
+
+    def who(self):
+        found = re.search(r"sid=(bob|carol)", self.headers.get("Cookie", ""))
+        return found and found.group(1)
+
+    def form(self):
+        return {key: values[0] for key, values in parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()).items()}
+
+    def do_GET(self):
+        user, token = self.who(), f'<input type="hidden" name="csrf" value="t-{self.who()}">'
+        if not user:
+            return self.answer(302, "", [("Location", "/login")])
+        if self.path == "/":
+            return self.answer(200, f"<html><h1>Home</h1>{token}</html>")
+        card = self.server.cards.get(self.path.removeprefix("/cards/"))
+        if card and card["owner"] == user:
+            return self.answer(200, f"<html><h1>{html.escape(card['title'])}</h1>{token}</html>")
+        return self.answer(404, "no such card")
+
+    def do_POST(self):
+        user = self.who()
+        if self.path in ("/login", "/cards"):
+            sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if self.path == "/login" and sent.get("user") in ("bob", "carol"):
+                return self.answer(200, "welcome", [("Set-Cookie", f"sid={sent['user']}; Path=/")])
+            if self.path == "/cards" and user:
+                key = str(len(self.server.cards) + 1)
+                self.server.cards[key] = {"owner": user, "title": sent.get("title", "")}
+                return self.answer(201, json.dumps({"id": int(key)}))
+            return self.answer(401, "no")
+        found = re.fullmatch(r"/cards/(\d+)/(edit|rename|delete)", self.path)
+        sent = self.form()
+        card = found and self.server.cards.get(found.group(1))
+        if not user or not card or sent.get("csrf") != f"t-{user}":
+            return self.answer(302, "", [("Location", "/login")])
+        if found.group(2) == "delete":
+            del self.server.cards[found.group(1)]
+        elif found.group(2) == "edit" or card["owner"] == user:
+            card["title"] = sent.get("title", "")
+        return self.answer(302, "", [("Location", f"/cards/{found.group(1)}")])
+
+
 class MutateTests(unittest.TestCase):
     def setUp(self, handler=Shop):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        server.notes, server.hooks = [], []
+        server.notes, server.hooks, server.cards = [], [], {}
         self.server = server
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -471,6 +516,43 @@ class MutateTests(unittest.TestCase):
         # carol's document, listed to her only, was read by bob on the route that checks no owner; the twin refused it, and
         # the page that refuses with a 200 said so, which is not a crossing
         self.assertEqual({(row["path"], row["signal"]) for row in rows if row["case"].startswith("x")}, {("/docs/57", "crossed"), ("/page/57", "status")})
+
+    def test_a_write_is_sent_again_as_every_other_identity_and_judged_by_what_the_owner_reads_back(self):
+        self.doCleanups()
+        self.setUp(Board)
+        page = {"csrf": {"body": 'name="csrf" value="([^"]+)"'}}
+        bob = {"target": self.target, "cases": [
+            {"id": "bob-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "bob-new", "method": "POST", "path": "/cards", "session": "bob", "json": {"title": "card-{run}"}, "take": {"card": ["id"]}, "expect_status": [201]},
+            {"id": "bob-page", "path": "/cards/{card}", "session": "bob", "take": page, "expect_status": [200]},
+            {"id": "bob-edit", "method": "POST", "path": "/cards/{card}/edit", "session": "bob", "form": {"csrf": "{csrf}", "title": "edit-{run}"}, "expect_status": [302]},
+            {"id": "bob-view", "path": "/cards/{card}", "session": "bob", "requires": ["bob-edit"], "expect_status": [200]},
+            {"id": "bob-rename", "method": "POST", "path": "/cards/{card}/rename", "session": "bob", "form": {"csrf": "{csrf}", "title": "renamed {run}"}, "expect_status": [302]},
+            {"id": "bob-view2", "path": "/cards/{card}", "session": "bob", "requires": ["bob-rename"], "expect_status": [200]},
+            {"id": "bob-new2", "method": "POST", "path": "/cards", "session": "bob", "json": {"title": "gone-{run}"}, "take": {"card2": ["id"]}, "expect_status": [201]},
+            {"id": "bob-del", "method": "POST", "path": "/cards/{card2}/delete", "session": "bob", "form": {"csrf": "{csrf}", "confirm": "yes"}, "expect_status": [302]},
+            {"id": "bob-gone", "path": "/cards/{card2}", "session": "bob", "requires": ["bob-del"], "expect_status": [404]}]}
+        carol = {"target": self.target, "cases": [
+            {"id": "carol-in", "method": "POST", "path": "/login", "session": "carol", "json": {"user": "carol"}, "expect_status": [200]},
+            {"id": "carol-home", "path": "/", "session": "carol", "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            for plan in (bob, carol):
+                dast.run(plan, writes=True, out=self.out / "runs")
+        with patch("sys.stdout") as printed:
+            self.assertEqual(mutate.main(["mutate.py", "--matrix", str(self.out / "runs"), str(self.out / "plans")]), 0)
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        (self.out / "matrix").mkdir()
+        for name in told["plans"]:
+            with patch.object(dast, "INTERVAL", 0):
+                dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "matrix")
+        rows = mutate.triage(self.out / "matrix")
+        # carol edited and deleted bob's cards, with her own form token; her rename was refused with a redirect, as was every
+        # write sent without a sign-in, and bob's own rename shows on his card, so the refusal is judged, not assumed
+        self.assertEqual({(row["path"], row["signal"], tuple(row["markers"])) for row in rows if row["case"].startswith("w")},
+                         {("/cards/{card}/edit", "crossed", ("as carol",)), ("/cards/{card2}/delete", "crossed", ("as carol",)),
+                          # a new card has a page of its own, not the one read back: the making cannot be judged there, and says so
+                          ("/cards", "unjudged", ("the owner's own write did not show on the page read back",))})
+        self.assertEqual(told["writes"], 4)  # the card's making, its edit, its rename and its delete
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):
