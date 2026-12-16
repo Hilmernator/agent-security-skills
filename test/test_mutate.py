@@ -217,6 +217,21 @@ class MutateTests(unittest.TestCase):
         quiet = [row for row in reports if row["id"].startswith("m") and any(case["id"] == row["id"] and case["path"].startswith("/items/") for case in varied)]
         self.assertTrue(quiet and all(row["state"] == "pass" for row in quiet), quiet)
 
+    def test_under_a_cap_every_request_first_parameter_gets_every_kind_before_any_second_parameter(self):
+        plan = {"target": self.target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "search", "path": "/search?q=lamp&sort=name", "session": "bob", "requires": ["sign-in"], "expect_status": [200]},
+            {"id": "search-2", "path": "/search?q=desk&page=2", "session": "bob", "requires": ["sign-in"], "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        with patch("sys.stdout") as printed:
+            self.assertEqual(mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans"), "--max", "26"]), 0)
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        varied = [case["id"] for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"] if re.match(r"m\d+-\d+-", case["id"])]
+        kinds = {name.rsplit("-", 1)[1] for name in varied if name.split("-")[1] == "0"}
+        self.assertTrue({"quote", "path", "markup", "cmd"} <= kinds, kinds)  # the first parameter got the late kinds too
+        self.assertTrue(told["left_out_kinds"])  # and the run says what the cap cut
+
     def test_a_value_stored_and_shown_on_another_page_is_caught_where_it_is_shown(self):
         plan = {"target": self.target, "cases": [
             {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},

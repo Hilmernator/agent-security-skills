@@ -31,9 +31,9 @@ lacks (`missing parameter action`, `name is required`) is sent again with that f
 elsewhere, else as an id of that name an answer held: once it works, the next pass varies it like any other. A refused statement (a
 value that begins like SQL, answered 400, 403 or 422) is sent again composed (`c…`: a CTE, a subquery, comments, mixed-case
 keywords, stacked after a harmless one), and a refused page under a page a visitor got; a success there is a bypass. Past --max (900), the bypasses,
-headers and triggers go first, then every request's first parameter before any request's second.
+headers and triggers go first, then every request's first parameter, with every kind, before any request's second.
 
-Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N}; exit 2 when the out folder holds no case that worked.
+Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N, "left_out_kinds": {kind: N}}; exit 2 when the out folder holds no case that worked.
 
     mutate.py --triage <out folder>
 
@@ -46,6 +46,7 @@ import base64
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlsplit
 
@@ -782,20 +783,21 @@ def main(argv):
         if 200 <= status < 300:
             made_here += swaps(plan, case, number, found, seen)
         groups.setdefault(id(plan), (plan, pages, []))[2].append((case, made_here))
-    # When there are more variants than --max, every request gets its strongest kinds before any request gets the rest:
-    # bypasses and headers of elsewhere, then a quote, an expression and the addresses inside, then the others.
+    # When there are more variants than --max, the bypasses, headers of elsewhere and triggers go first; then every
+    # request's first parameter with every kind before any request's second, so a cap cuts parameters, never kinds.
     first = {"quote": 1, "expr": 1, "sqltrue": 1, "sqlfalse": 1, "loopback": 1, "any": 1, "file": 2, "metadata": 2, "path": 2, "scheme": 2, "markup": 3, "cmd": 3}
-    # A write's address followed by its trigger is ranked with the bypasses; within a rank, every request's first parameter
-    # comes before any request's second, and the kinds of one parameter stay together (a true and a false condition).
+    # Within one parameter, a quote, an expression and the addresses inside come before the others, and the kinds of one
+    # parameter stay together (a true and a false condition).
     order = []
     for plan, pages, items in groups.values():
         for case, more in items:
             for turn, variant in enumerate(more):
                 name = variant["id"]
                 number, count = re.match(r"[a-z](\d+)-(\d+)?", name).groups()
-                rank = (0 if name[0] in "fxrc" or "-h-" in name else 1 if re.search(r"-(slash|encoded|sel-.*|public-a|dotsemi-a)\Z", name) else 2 if name[0] == "d"
+                tier = 0 if name[0] in "fxrc" or "-h-" in name else 1
+                kind = (1 if re.search(r"-(slash|encoded|sel-.*|public-a|dotsemi-a)\Z", name) else 2 if name[0] == "d"
                         else first.get(name.rsplit("-", 1)[1], 2))
-                order.append((rank, int(count or 0), int(number), turn, name))
+                order.append((tier, int(count or 0), kind, int(number), turn, name))
     # The refusals asked again take at most a quarter: an app that refuses hundreds of pages would fill the rest with them.
     chosen_ids, refusals = set(), 0
     for item in sorted(order):
@@ -806,6 +808,7 @@ def main(argv):
                 continue
             refusals += 1
         chosen_ids.add(item[-1])
+    cut_kinds = Counter(item[-1].rsplit("-", 1)[1] for item in order if item[-1] not in chosen_ids and item[-1][0] == "m")
     # The pages read again after the variants: first those beside the objects the variants changed (the same first two path
     # segments: a report's other tabs, the list it shows in), then the rest, VIEWS at most.
     for key, (plan, pages, items) in list(groups.items()):
@@ -854,7 +857,8 @@ def main(argv):
                         left += 1
             flush(plan, chosen, extra, pages)
     signs = {"sign_ins_from": plans[last_from - 1]} if last_from and last_from <= len(plans) else {}
-    print(json.dumps({"plans": plans, "variants": made, "parameters": asked, "left_out": left, **signs}))
+    told = {"left_out_kinds": dict(cut_kinds)} if cut_kinds else {}
+    print(json.dumps({"plans": plans, "variants": made, "parameters": asked, "left_out": left, **told, **signs}))
     return 0 if plans else 2
 
 
