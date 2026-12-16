@@ -191,6 +191,11 @@ class MutateTests(unittest.TestCase):
         self.assertTrue([case for case in cases if case["id"].startswith("d") and case["path"] == "/items/7/"])
         # A sign-in is varied in a session of its own, so the identity the other variants use stays signed in.
         self.assertEqual({case["session"] for case in varied if case["path"] == "/login"} & {"bob"}, set())
+        # and in the last plans, from the one it names on: failed sign-ins count toward a lockout of the account or the address
+        late = told["plans"].index(told["sign_ins_from"])
+        for index, name in enumerate(told["plans"]):
+            login = [case for case in json.loads(Path(name).read_text())["cases"] if case["id"].startswith("m") and case["path"] == "/login"]
+            self.assertEqual(bool(login), index >= late, name)
         reports = []
         for name in told["plans"]:
             with patch.object(dast, "INTERVAL", 0):

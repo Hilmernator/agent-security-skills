@@ -11,7 +11,8 @@ back unescaped: each failed variant is a candidate. After the variants, each pla
 (`seen-…` cases), and none may hold a trace of them: a value stored and shown later, on another page or to another user, is
 caught there, and a markup trace names the variant that left it (`<dast-m4-2-markup>`). A value that is a URL is also sent as an address inside (the instance
 itself, `[::]`, a file, cloud metadata), and the answer must refuse it. Sign-ins are varied in a session of their own, so a failed variant does
-not sign the run's identities out. Deletes, races, witnesses and env-filled fields are left as they are.
+not sign the run's identities out, and in the last plans (`sign_ins_from` names the first), since failed sign-ins count
+toward a lockout that would refuse the other plans' sign-ins. Deletes, races, witnesses and env-filled fields are left as they are.
 
 A request that was refused (401 or 403) is asked again where a router and its check can disagree (a trailing slash, `;x`,
 `/./`, the case of a letter, an encoded character) and with the mode selectors the app reads elsewhere (`service=`,
@@ -243,7 +244,22 @@ def changed(case, place, key, value):
 
 
 def variants(plan, case, status, number):
-    """The variant cases of one case that worked, each after the case itself."""
+    """The variant cases of one case that worked, each after the case itself; a sign-in's marked to go last."""
+    late = signs_in(plan, case)
+    for variant in each_variant(plan, case, status, number):
+        yield {**variant, "_late": True} if late else variant
+
+
+def signs_in(plan, case):
+    """Whether the case is a sign-in: it takes a session token, or it is the first case of its session."""
+    first = {}
+    for item in plan["cases"]:
+        if "session" in item:
+            first.setdefault(item["session"], item["id"])
+    return "session_token" in case or first.get(case.get("session")) == case["id"]
+
+
+def each_variant(plan, case, status, number):
     first = {}
     for item in plan["cases"]:
         if "session" in item:
@@ -806,28 +822,39 @@ def main(argv):
             plans.append(str(name))
             made += len(extra)
 
-    for plan, pages, items in groups.values():
-        sources = [page["requires"][-1] for page in pages]
-        chosen, extra = [], []
-        for case, more in items:
-            asked += len({variant["id"].rsplit("-", 1)[0] for variant in more})
-            for variant in more:
-                needs = [case["id"], *variant.pop("_needs", [])]  # the cases a trigger needs besides the write
-                if variant["id"] not in chosen_ids:
-                    left += 1
-                    continue
-                base = cut(plan, chosen + needs + sources)
-                if extra and len(base["cases"]) + len(extra) + 1 + len(pages) > dast.LOCAL_CASES:
-                    flush(plan, chosen, extra, pages)
-                    chosen, extra = [], []
-                    base = cut(plan, needs + sources)
-                chosen += [item for item in needs if item not in chosen]
-                if accepted(base, extra + [variant]):
-                    extra.append(variant)
-                else:
-                    left += 1
-        flush(plan, chosen, extra, pages)
-    print(json.dumps({"plans": plans, "variants": made, "parameters": asked, "left_out": left}))
+    # A sign-in's variants come in the last plans: each failed sign-in counts toward a lockout of the account or the
+    # address, and a lockout before the other plans would refuse their sign-ins too.
+    last_from = None
+    for late in (False, True):
+        if late and last_from is None:
+            last_from = len(plans) + 1
+        for plan, pages, items in groups.values():
+            sources = [page["requires"][-1] for page in pages]
+            chosen, extra = [], []
+            for case, more in items:
+                if not late:
+                    asked += len({variant["id"].rsplit("-", 1)[0] for variant in more})
+                for variant in more:
+                    if variant.get("_late", False) != late:
+                        continue
+                    variant.pop("_late", None)
+                    needs = [case["id"], *variant.pop("_needs", [])]  # the cases a trigger needs besides the write
+                    if variant["id"] not in chosen_ids:
+                        left += 1
+                        continue
+                    base = cut(plan, chosen + needs + sources)
+                    if extra and len(base["cases"]) + len(extra) + 1 + len(pages) > dast.LOCAL_CASES:
+                        flush(plan, chosen, extra, pages)
+                        chosen, extra = [], []
+                        base = cut(plan, needs + sources)
+                    chosen += [item for item in needs if item not in chosen]
+                    if accepted(base, extra + [variant]):
+                        extra.append(variant)
+                    else:
+                        left += 1
+            flush(plan, chosen, extra, pages)
+    signs = {"sign_ins_from": plans[last_from - 1]} if last_from and last_from <= len(plans) else {}
+    print(json.dumps({"plans": plans, "variants": made, "parameters": asked, "left_out": left, **signs}))
     return 0 if plans else 2
 
 
