@@ -532,7 +532,8 @@ class MutateTests(unittest.TestCase):
             {"id": "bob-new2", "method": "POST", "path": "/cards", "session": "bob", "json": {"title": "gone-{run}"}, "take": {"card2": ["id"]}, "expect_status": [201]},
             {"id": "bob-del", "method": "POST", "path": "/cards/{card2}/delete", "session": "bob", "form": {"csrf": "{csrf}", "confirm": "yes"}, "expect_status": [302]},
             {"id": "bob-gone", "path": "/cards/{card2}", "session": "bob", "requires": ["bob-del"], "expect_status": [404]}]}
-        carol = {"target": self.target, "cases": [
+        carol = {"target": self.target, "cases": [  # her session opens with the sign-in page, as a form app's does, then signs in
+            {"id": "carol-page", "path": "/", "session": "carol", "expect_status": [302]},
             {"id": "carol-in", "method": "POST", "path": "/login", "session": "carol", "json": {"user": "carol"}, "expect_status": [200]},
             {"id": "carol-home", "path": "/", "session": "carol", "expect_status": [200]}]}
         with patch.object(dast, "INTERVAL", 0):

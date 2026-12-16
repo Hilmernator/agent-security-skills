@@ -1190,6 +1190,17 @@ def marked(case, place, key, template, marker):
     return changed(case, place, key, value)
 
 
+def sign_ins(plan):
+    """The id of each session's sign-in: its first write or token request, else its first case."""
+    found, first = {}, {}
+    for case in plan["cases"]:
+        if "session" in case:
+            first.setdefault(case["session"], case["id"])
+            if case.get("method", "GET") != "GET" or "session_token" in case:
+                found.setdefault(case["session"], case["id"])
+    return {found.get(session, name) for session, name in first.items()}
+
+
 def matrix_plans(out, where):
     """Plans that send each write again as each other identity; (plans, writes, counts)."""
     runs, people, pages = [], {}, {}
@@ -1203,8 +1214,12 @@ def matrix_plans(out, where):
         runs.append((plan, cases, rows, sent, told.get("run_tag", "")))
         # An identity another write may be sent as: a credential a case carried, or a session whose sign-in was followed by a
         # page that answered 200 (a sign-in a plan expected to fail leaves nothing after it).
-        first, used = {}, set()
+        # A session's sign-in is its first write or token request (a form app's session opens with the sign-in page, a GET),
+        # else its first case: what is taken over is that case and what it needs.
+        first, used, signin = {}, set(), {}
         for case in plan["cases"]:
+            if "session" in case and case["session"] not in signin and (case.get("method", "GET") != "GET" or "session_token" in case):
+                signin[case["session"]] = case["id"]
             if "session" in case and case["session"] not in first:
                 first[case["session"]] = case["id"]
             elif ("session" in case and case.get("method", "GET") == "GET" and rows.get(case["id"], {}).get("state") == "pass"
@@ -1219,7 +1234,7 @@ def matrix_plans(out, where):
                 continue
             if own:
                 people[who] = ("headers", own)
-            elif case.get("session") in used and first.get(case["session"]) == case["id"]:
+            elif case.get("session") in used and signin.get(case["session"], first.get(case["session"])) == case["id"]:
                 people[who] = ("session", plan, case["id"])
         for name, method, status, _, text, _ in sent:
             case = cases.get(name)
@@ -1233,7 +1248,7 @@ def matrix_plans(out, where):
         for name, method, status, headers, _, _ in sent:
             case, row = cases.get(name), rows.get(name, {})
             if (not case or method == "GET" or SKIP.match(name) or row.get("state") != "pass" or not 200 <= (status or 0) < 400
-                    or {"witness", "parallel", "session_token", "multipart"} & case.keys() or signs_in(plan, case)):
+                    or {"witness", "parallel", "session_token", "multipart"} & case.keys() or signs_in(plan, case) or name in sign_ins(plan)):
                 continue
             removes = method == "DELETE" or bool(DELETES.search(case["path"]))
             if not removes and ENDS.search(case["path"]):
