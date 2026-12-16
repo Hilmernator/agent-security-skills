@@ -310,12 +310,26 @@ def take_shape(where):
     if "segment" in where and (type(where["segment"]) is not int or not 1 <= where["segment"] <= 32):
         return False
     if "body" in where:
-        # ponytail: the pattern runs on an answer of up to one MiB with no time limit; the agent writes it, the answer cannot choose it.
         try:
             return isinstance(where["body"], str) and len(where["body"]) <= 256 and len(where) == 1 and re.compile(where["body"]).groups == 1
         except re.error:
             return False
     return path(where["json"]) if "json" in where else isinstance(where["header"], str) and bool(HEADER_NAME.fullmatch(where["header"]))
+
+
+TAKE_SECONDS = 5
+
+
+def body_match(pattern, text):
+    """The first group of the pattern in the text, or None. It runs in a child process with a time limit: a pattern
+    that backtracks on a large answer would otherwise stop the whole run, and Python's re cannot be interrupted."""
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", "import re, sys\nfound = re.search(sys.argv[1], sys.stdin.read())\n"
+                               "sys.stdout.write('1' + found.group(1) if found and found.group(1) is not None else '0')", pattern],
+                              input=text, capture_output=True, text=True, timeout=TAKE_SECONDS)
+    except subprocess.TimeoutExpired:
+        return None
+    return done.stdout[1:] if done.stdout.startswith("1") else None
 
 
 def take_value(where, headers, text, parsed):
@@ -331,8 +345,7 @@ def take_value(where, headers, text, parsed):
                 continue
         return jar[where["cookie"]].coded_value if where["cookie"] in jar else None
     if "body" in where:
-        found = re.search(where["body"], text)
-        return found.group(1) if found else None
+        return body_match(where["body"], text)
     value = dig(parsed, where["json"]) if "json" in where else next((item for key, item in headers if key.lower() == where["header"].lower()), None)
     if "query" not in where and "segment" not in where:
         return value

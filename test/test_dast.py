@@ -1191,6 +1191,14 @@ class DastTests(unittest.TestCase):
         self.assertEqual(rows["known-too"]["state"], "pass")  # another token, another name, another time: alike
         self.assertEqual((rows["unknown"]["state"], rows["unknown"]["differs"]), ("assertion-failed", ["failed", "Failed"]))
 
+    def test_a_body_take_that_backtracks_gives_up_instead_of_stopping_the_run(self):
+        self.assertEqual(dast.body_match(r'name="csrf" value="([^"]+)"', '<input name="csrf" value="tok-1">'), "tok-1")
+        self.assertIsNone(dast.body_match(r"x=(\d+)", "nothing here"))
+        started = time.monotonic()
+        with patch.object(dast, "TAKE_SECONDS", 1):
+            self.assertIsNone(dast.body_match(r"((a+)+)$", "a" * 40 + "b"))
+        self.assertLess(time.monotonic() - started, 4)
+
     def test_options_and_head_are_reads_that_send_no_body(self):
         class Verbs(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -1483,6 +1491,24 @@ class DastTests(unittest.TestCase):
         plan["cases"][0]["take"] = {"run": ["changed_by"]}  # the tag is the runner's own name
         with self.assertRaises(ValueError):
             dast.validate_plan(plan, writes=True)
+
+    def test_peek_says_where_a_redirect_points(self):
+        places = {"/go": "/login?next=%2Fsecret&sig=synthetic-signature-canary", "/out": "https://elsewhere.example/landing", "/own": None}
+
+        class Redirect(Handler):
+            def do_GET(self):
+                where = places[self.path] or f"http://{self.headers['Host']}/dash"
+                self.send_response(302)
+                self.send_header("Location", where)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+        _, target = self.server(Redirect)
+        where = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(where))
+        with patch.object(dast, "INTERVAL", 0):
+            directory, _ = dast.run({"target": target, "cases": [{"id": name.strip("/"), "path": name, "expect_status": [302]} for name in places]}, out=where)
+        self.assertEqual([peek.peek(directory, case)["location"] for case in ("go", "out", "own")],
+                         ["/login?next=&sig=", "<other origin: https://elsewhere.example>", "/dash"])
 
     def test_peek_shows_the_structure_of_an_answer_and_none_of_its_content(self):
         answers = {"/api/doc": ("application/json", json.dumps({"id": "doc-7f3a", "count": 3, "title": "A synthetic title, with prose <b>x</b>", "api_key": "sk-synthetic-canary",

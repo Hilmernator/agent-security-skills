@@ -3,7 +3,8 @@
 
   peek.py <run directory> <case id>
 
-Prints one JSON object: the status, the answer's header names, and
+Prints one JSON object: the status, the answer's header names (and for a redirect, `location`: the path and query names
+it points to on the app's own origin, or the other origin's host), and
   for a JSON answer   every field with its type; a list shows its length, the shape of its first item, and of up to 30
                       items the fields that tell them apart
   for an HTML answer  each form (method, action, field names) and the paths the page links to
@@ -114,6 +115,20 @@ def link(text):
     return path + ("?" + "&".join(f"{name}=" for name in names) if names else "")
 
 
+def redirect(where, asked):
+    """Where a redirect points: the path and query names for the app's own origin, the host for another one."""
+    try:
+        url, origin = urlsplit(where.strip()), urlsplit(asked)
+    except ValueError:
+        return "<unreadable>"
+    if url.netloc and (url.scheme, url.netloc) != (origin.scheme or url.scheme, origin.netloc):
+        host = url.hostname or ""
+        return f"<other origin: {url.scheme or 'scheme-relative'}://{host if re.fullmatch(r'[A-Za-z0-9.:-]{1,100}', host) else '<other>'}>"
+    if url.scheme and url.scheme not in ("http", "https"):
+        return f"<{url.scheme if re.fullmatch(r'[a-z][a-z0-9+.-]{0,20}', url.scheme) else 'other'} URL>"
+    return link(url._replace(scheme="", netloc="").geturl() or "/") or "<unreadable>"
+
+
 def reason(value, depth=0):
     """What a refusal says: the first text under a field a framework puts its reason in, or the text itself."""
     if isinstance(value, str):
@@ -134,6 +149,9 @@ def peek(run, case):
                 body = base64.b64decode(answer["content"]["text"])
                 kind = answer["content"]["mimeType"].split(";")[0].strip().lower()
                 out = {"status": answer["status"], "headers": sorted({h["name"].lower() for h in answer["headers"]}), "content_type": kind if re.fullmatch(r"[a-z0-9.+/-]{1,80}", kind) else "<other>", "bytes": len(body)}
+                where = next((h["value"] for h in answer["headers"] if h["name"].lower() == "location"), None)
+                if where is not None and 300 <= answer["status"] < 400:
+                    out["location"] = redirect(where, entry["request"]["url"])
                 text = body.decode("utf-8", "replace")
                 try:
                     parsed = json.loads(text)

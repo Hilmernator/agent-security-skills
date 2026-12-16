@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: a `take` body pattern runs in a child process and gives up after five seconds, so a pattern that backtracks on a large answer no longer stops the run; `peek.py` shows where a redirect points (`location`: the path and query names on the app's own origin, or the other origin's host).
 - local-dast: `mutate.py --triage` no longer stops on a case whose `after` list is empty.
 - local-dast: the runner keeps answers up to 8 MiB (was 1 MiB), so the script bundles of a single-page app and a metrics page can be read and searched for the API paths they name.
 - local-dast: `coverage.py` counts a case for a route whose method is `ANY`, and for every route that fits it equally well (a path listed twice), so such routes no longer stay missing after they were asked.
