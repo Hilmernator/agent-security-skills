@@ -9,7 +9,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "local-dast" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -209,9 +209,10 @@ class MutateTests(unittest.TestCase):
         self.assertEqual((told["parameters"], told["left_out"]), (6, 0))  # the query, the id in the path, the sign-in's user and headers, the address, the refused read
         cases = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"]]
         varied = [case for case in cases if case["id"].startswith("m")]
-        # the sign-in's user: seven kinds, a scheme and two headers of elsewhere; the query: seven; the id in the path: six (no
-        # markup); the address: seven, a scheme and four addresses inside
-        self.assertEqual(len(varied), 10 + 7 + 6 + 12)
+        # the sign-in's user: eight kinds, a scheme and two headers of elsewhere; the query: eight; the id in the path: seven (no
+        # markup); the address: eight, a scheme and four addresses inside
+        self.assertEqual(len(varied), 11 + 8 + 7 + 13)
+        self.assertIn("lamp'+(9871*13)+'\"+(9871*13)+\"", {unquote(case["path"].split("=", 1)[1]) for case in varied if case["id"].endswith("-concat") and case["path"].startswith("/search")})
         # The refused read is asked again where a router and its check can disagree, and none of those got through here.
         self.assertTrue([case for case in cases if case["id"].startswith("d") and case["path"] == "/items/7/"])
         # A sign-in is varied in a session of its own, so the identity the other variants use stays signed in.
@@ -229,13 +230,13 @@ class MutateTests(unittest.TestCase):
         failed = {row["id"].rsplit("-", 1)[1] for row in reports if row["id"].startswith("m") and row["state"] == "assertion-failed"
                   and any(case["id"] == row["id"] and case["path"].startswith("/search") for case in varied)}
         # the SQL error (a quote, and the two conditions in quotes) and the markup written back; the arithmetic and the path were not acted on
-        self.assertEqual(failed, {"quote", "sqltrue", "sqlfalse", "markup"})
+        self.assertEqual(failed, {"quote", "concat", "sqltrue", "sqlfalse", "markup"})
         inside = {row["id"].rsplit("-", 1)[1] for row in reports if row["state"] == "assertion-failed"
                   and any(case["id"] == row["id"] and case["path"] == "/hooks" for case in varied)}
         self.assertEqual(inside, {"loopback", "any", "file", "metadata"})  # the hook takes any address; the other kinds only had to not break it
         # The triage puts what the app acted on first, and names only the markers it sent.
         ranked = {(row["case"].rsplit("-", 1)[1], row["signal"]) for row in mutate.triage(self.out / "mutated") if row["path"].startswith("/search")}
-        self.assertEqual(ranked, {("markup", "acted"), ("quote", "interpreter"), ("sqltrue", "interpreter"), ("sqlfalse", "interpreter")})
+        self.assertEqual(ranked, {("markup", "acted"), ("quote", "interpreter"), ("concat", "interpreter"), ("sqltrue", "interpreter"), ("sqlfalse", "interpreter")})
         signals = [row["signal"] for row in mutate.triage(self.out / "mutated")]
         self.assertEqual(signals, sorted(signals, key=["acted", "crossed", "interpreter", "status", "app-wide answer", "breaks on any change"].index))
         self.assertFalse([row for row in reports if row["id"].startswith("d") and row["state"] != "pass"])
@@ -346,6 +347,11 @@ class MutateTests(unittest.TestCase):
         # pass of mutate.py varies it like any request that worked.
         # The refused statement went through once wrapped in a common table expression and a subquery.
         self.assertTrue({"acted"} == {row["signal"] for name, row in rows.items() if name.startswith("c") and name.endswith(("-cte", "-sub"))}, rows.keys())
+        # and it was also sent in each slot of a larger statement: a CTE before a set operation, each branch, a scalar, EXISTS
+        sent = {case["id"].rsplit("-", 1)[1]: case["json"]["sql"] for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"]
+                if case["id"].startswith("c")}
+        self.assertTrue(sent["ctesetop"].startswith("WITH dast AS (SELECT LOAD_FILE") and " UNION " in sent["ctesetop"], sent)
+        self.assertTrue({"setopcte", "setopfirst", "intersect", "scalar", "exists", "having", "ordered"} <= sent.keys(), sent.keys())
         mended = [row for run in (self.out / "mutated").glob("*/report.json") for row in json.loads(run.read_text())["cases"] if row["id"].startswith("r")]
         self.assertIn(("pass", 200), {(row["state"], row.get("status")) for row in mended}, mended)
 

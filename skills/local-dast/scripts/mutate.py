@@ -30,7 +30,8 @@ credential a case carries, else its session's sign-in. A request that expected s
 lacks (`missing parameter action`, `name is required`) is sent again with that field (`r…` cases), valued as the runs sent it
 elsewhere, else as an id of that name an answer held: once it works, the next pass varies it like any other. A refused statement (a
 value that begins like SQL, answered 400, 403 or 422) is sent again composed (`c…`: a CTE, a subquery, comments, mixed-case
-keywords, stacked after a harmless one), and a refused page under a page a visitor got; a success there is a bypass. Past --max (900), the bypasses,
+keywords, stacked after a harmless one, and in each slot of a larger statement: a CTE before a set operation, each branch
+of one, a scalar, EXISTS, HAVING, after ORDER BY), and a refused page under a page a visitor got; a success there is a bypass. Past --max (900), the bypasses,
 headers and triggers go first, then every request's first parameter, with every kind, before any request's second.
 
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N, "left_out_kinds": {kind: N}}; exit 2 when the out folder holds no case that worked.
@@ -75,6 +76,9 @@ LINKS = ['href="javascript:alert(document.domain)"', 'href="data:text/html,dast"
 KINDS = {  # name: (value from the original and the variant's id, the words its answer must not hold)
     "quote": (lambda value, tag: f"{value}'\"", lambda tag: SIGNS),
     "expr": (lambda value, tag: "{{9871*13}}${9871*13}#{9871*13}<%=9871*13%>%{9871*13}", lambda tag: [PRODUCT, *SIGNS]),
+    # out of the string the value lands in, inside a template or an expression: '...'+(n)+'...' is computed where a bare
+    # expression is only text
+    "concat": (lambda value, tag: f"{value}'+(9871*13)+'\"+(9871*13)+\"", lambda tag: [PRODUCT, *SIGNS]),
     "path": (lambda value, tag: "../../../../../../../../../../etc/passwd", lambda tag: SIGNS),
     "cmd": (lambda value, tag: f"{value};id;`id`$(id)|id", lambda tag: SIGNS),
     "markup": (lambda value, tag: f"{value}<dast-{tag}>", lambda tag: [f"<dast-{tag}>", *SIGNS[:-3]]),
@@ -609,6 +613,15 @@ COMPOSED = {
     # the keywords only: a path or a name in quotes keeps its letters
     "case": lambda q: re.sub(r"\b[A-Z_]{2,}\b", lambda word: "".join(c.lower() if i % 2 else c for i, c in enumerate(word.group(0))), q),
     "stacked": lambda q: f"SELECT 1; {q}",
+    # the statement in each slot of a larger one, not only deeper: an allow-list walker misses node types, not depths
+    "ctesetop": lambda q: f"WITH dast AS ({q}) SELECT * FROM dast UNION SELECT * FROM dast",
+    "setopcte": lambda q: f"SELECT * FROM (SELECT 1) AS dast_a UNION ALL (WITH dast AS ({q}) SELECT * FROM dast)",
+    "setopfirst": lambda q: f"{q} UNION SELECT * FROM ({q}) AS dast",
+    "intersect": lambda q: f"SELECT * FROM ({q}) AS dast_a INTERSECT SELECT * FROM ({q}) AS dast_b",
+    "scalar": lambda q: f"SELECT ({q}) AS dast",
+    "exists": lambda q: f"SELECT 1 AS dast WHERE EXISTS ({q})",
+    "having": lambda q: f"SELECT 1 AS dast GROUP BY 1 HAVING EXISTS ({q})",
+    "ordered": lambda q: f"SELECT * FROM ({q}) AS dast_a UNION SELECT * FROM ({q}) AS dast_b ORDER BY 1 LIMIT 100",
 }
 
 
@@ -928,7 +941,7 @@ def main(argv):
         groups.setdefault(id(plan), (plan, pages, []))[2].append((case, made_here))
     # When there are more variants than --max, the bypasses, headers of elsewhere and triggers go first; then every
     # request's first parameter with every kind before any request's second, so a cap cuts parameters, never kinds.
-    first = {"quote": 1, "expr": 1, "sqltrue": 1, "sqlfalse": 1, "loopback": 1, "any": 1, "file": 2, "metadata": 2, "path": 2, "scheme": 2, "markup": 3, "cmd": 3}
+    first = {"quote": 1, "expr": 1, "concat": 1, "sqltrue": 1, "sqlfalse": 1, "loopback": 1, "any": 1, "file": 2, "metadata": 2, "path": 2, "scheme": 2, "markup": 3, "cmd": 3}
     # Within one parameter, a quote, an expression and the addresses inside come before the others, and the kinds of one
     # parameter stay together (a true and a false condition).
     order = []

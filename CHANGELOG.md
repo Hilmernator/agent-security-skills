@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: `mutate.py` sends each value breaking out of the string it lands in (`'+(9871*13)+'`, a `concat` kind), and a refused statement in each slot of a larger one (a CTE before a set operation, each branch of one, a scalar subquery, `EXISTS`, `HAVING`, after `ORDER BY`), not only nested deeper.
 - local-dast: `mutate.py --forms` writes plans that send the forms each identity's pages showed, with the page's own token and filled-in values taken at run time and a plain value in every other field; the next `mutate.py` pass varies every form that worked. Before, writes were often sent with a made-up body that validation refused and that coverage still counted as asked.
 - local-dast: `discover` asks the usual places of API descriptions and API group lists as well (`apis`, `openapi/v3`, `v3/api-docs` and others), and SKILL.md has a route that moved (301, 308, a 410 that names its successor) asked at its new place.
 - local-dast: SKILL.md makes identities that differ by grant, not by role: a same-role peer without an object's own grant, and the admin of a tenant the test made, who asks the admin routes with that tenant selected. A case one role down is refused by the role check and never reaches the object check.
