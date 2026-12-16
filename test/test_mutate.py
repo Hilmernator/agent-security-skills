@@ -153,10 +153,35 @@ class Docs(Shop):
         return self.answer(401, "no")
 
 
+class Desk(Shop):
+    """A page of forms: one that saves a note only with the page's fresh token, an empty draft field, a select's value and a
+    title; a password change and a form sent to another origin, which a replay leaves alone."""
+    def do_GET(self):
+        if urlsplit(self.path).path == "/desk" and "sid=bob" in self.headers.get("Cookie", ""):
+            token = f"tok{len(self.server.hooks)}x{threading.get_ident() % 1000}"
+            self.server.hooks.append(token)
+            return self.answer(200, '<html><form method="post" action="/desk"><input type="hidden" name="csrf" value="' + token + '">'
+                               '<input type="hidden" name="draft" value=""><select name="kind"><option value="a">A</option><option value="b">B</option>'
+                               '</select><input name="title"><button type="submit" name="go">Save</button></form>'
+                               '<form method="post" action="/password"><input type="password" name="pw"><input name="again"></form>'
+                               '<form action="https://elsewhere.example/x"><input name="q"></form></html>', [("Content-Type", "text/html")])
+        super().do_GET()
+
+    def do_POST(self):
+        if self.path == "/desk" and "sid=bob" in self.headers.get("Cookie", ""):
+            sent = {key: values[0] for key, values in parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode(), keep_blank_values=True).items()}
+            if sent.get("csrf") in self.server.hooks and sent.get("kind") == "a" and sent.get("draft") == "" and sent.get("title"):
+                self.server.notes.append(sent["title"])
+                return self.answer(303, "", [("Location", "/desk")])
+            return self.answer(400, "bad form")
+        super().do_POST()
+
+
 class MutateTests(unittest.TestCase):
     def setUp(self, handler=Shop):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         server.notes, server.hooks = [], []
+        self.server = server
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join()))
@@ -231,6 +256,33 @@ class MutateTests(unittest.TestCase):
         kinds = {name.rsplit("-", 1)[1] for name in varied if name.split("-")[1] == "0"}
         self.assertTrue({"quote", "path", "markup", "cmd"} <= kinds, kinds)  # the first parameter got the late kinds too
         self.assertTrue(told["left_out_kinds"])  # and the run says what the cap cut
+
+    def test_the_forms_a_page_shows_are_sent_with_its_own_token_and_then_varied(self):
+        self.doCleanups()
+        self.setUp(Desk)
+        plan = {"target": self.target, "cases": [
+            {"id": "sign-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "desk", "path": "/desk", "session": "bob", "requires": ["sign-in"], "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        with patch("sys.stdout") as printed:
+            self.assertEqual(mutate.main(["mutate.py", "--forms", str(self.out / "runs"), str(self.out / "forms")]), 0)
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        self.assertEqual((told["pages"], told["forms"]), (1, 1))  # the password form and the other origin's are left alone
+        written = json.loads(Path(told["plans"][0]).read_text())
+        sent = next(case for case in written["cases"] if case.get("method") == "POST" and case["path"] == "/desk")
+        self.assertEqual((sent["form"]["draft"], sorted(sent["form"])), ("", ["csrf", "draft", "kind", "title"]))
+        self.assertNotIn("tok", json.dumps(written))  # the token is taken when the plan runs, never written into it
+        with patch.object(dast, "INTERVAL", 0):
+            _, report = dast.run(written, writes=True, out=self.out / "runs")
+        self.assertEqual({row["id"]: row["state"] for row in report["cases"]}[sent["id"]], "pass")
+        self.assertTrue(any(note.startswith("dast-") for note in self.server.notes))
+        # what the replay got through is varied by the next pass, field by field
+        with patch("sys.stdout") as printed:
+            mutate.main(["mutate.py", str(self.out / "runs"), str(self.out / "plans")])
+        told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+        varied = [case for name in told["plans"] for case in json.loads(Path(name).read_text())["cases"] if case["id"].startswith("m")]
+        self.assertTrue([case for case in varied if case.get("form", {}).get("title", "").startswith("dast-") is False and case["path"] == "/desk"])
 
     def test_a_value_stored_and_shown_on_another_page_is_caught_where_it_is_shown(self):
         plan = {"target": self.target, "cases": [

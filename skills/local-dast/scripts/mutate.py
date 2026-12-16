@@ -35,6 +35,15 @@ headers and triggers go first, then every request's first parameter, with every 
 
 Prints {"plans": [...], "variants": N, "parameters": N, "left_out": N, "left_out_kinds": {kind: N}}; exit 2 when the out folder holds no case that worked.
 
+    mutate.py --forms <out folder> <plans folder>
+
+The forms the runs' pages showed, sent: for each page that answered with success, a copy of it (`g…-page`) that takes what
+the page fills in at run time (a hidden field such as a form token, a select's first option, a checked box), and each of its
+forms on the app's own origin sent by the same identity with those values and a plain one in every other field (`g…-N`).
+Sign-in, sign-out and password forms and forms sent elsewhere are left alone; an empty hidden field is sent empty, and one
+whose value a later request cannot carry is left out. Writes forms-01.json, ...; prints {"plans": [...], "pages": N,
+"forms": N}. A form that works is varied by the next plain pass like any other request.
+
     mutate.py --triage <out folder>
 
 After the plans have run: the failed variants and re-reads, strongest first (acted, interpreter, status), with the markers
@@ -43,6 +52,7 @@ answer to one kind on five or more requests (the app's input filter, not the han
 """
 
 import base64
+from html.parser import HTMLParser
 import json
 import re
 import sys
@@ -755,12 +765,145 @@ def triage(out):
     return sorted(rows, key=lambda row: (rank[row["signal"]], row["case"]))
 
 
+class Forms(HTMLParser):
+    """The forms of a page: method, action and each field's name, type and the value the page filled in."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms, self.select = [], None
+
+    def handle_starttag(self, tag, attrs):
+        a = {key: value or "" for key, value in attrs}
+        if tag == "form":
+            self.forms.append({"method": (a.get("method") or "get").lower(), "action": a.get("action", ""), "fields": {}})
+        elif tag in ("input", "select", "textarea") and a.get("name") and self.forms:
+            kind = a.get("type", "text").lower() if tag == "input" else tag
+            if kind in ("radio", "checkbox") and "checked" not in a and a["name"] in self.forms[-1]["fields"]:
+                return
+            self.forms[-1]["fields"][a["name"]] = (kind, a.get("value", "on" if kind in ("radio", "checkbox") else None))
+            self.select = a["name"] if tag == "select" else None
+        elif tag == "option" and self.select and self.forms and self.forms[-1]["fields"][self.select][1] is None:
+            self.forms[-1]["fields"][self.select] = ("select", a.get("value"))
+
+    def handle_endtag(self, tag):
+        if tag == "select":
+            self.select = None
+
+
+FILLS = {"email": "dast-{run}@example.test", "number": "1", "range": "1", "url": "https://example.test/", "date": "2026-01-02",
+         "datetime-local": "2026-01-02T10:00", "time": "10:00", "month": "2026-01", "week": "2026-W01", "tel": "5550100", "color": "#123456"}
+FORMS = 150
+
+
+def form_cases(case, text, status, number):
+    """For one page that answered with success, a copy of it that takes the values the page fills in (a hidden field, a
+    select's first option, a checked box) and each form of the app's own origin sent with them and a plain value in every
+    other field, as the same identity. What the page fills in comes from the page at run time, so a form token is fresh; an
+    empty one is sent empty, and one a later request cannot carry is left out."""
+    page = Forms()
+    try:
+        page.feed(text)
+    except Exception:  # a page the parser gives up on still gives the forms it had read
+        pass
+    copy = {**{key: item for key, item in case.items() if key in KEPT}, "id": f"g{number}-page", "expect_status": [status]}
+    takes, sends = {}, []
+    for index, form in enumerate(page.forms[:8]):
+        action = form["action"].strip() or case["path"]
+        if (URL.match(action) or action.startswith(("//", "#", "javascript:")) or ENDS.search(action)
+                or any(kind == "password" for kind, _ in form["fields"].values())):
+            continue
+        if not action.startswith("/"):
+            action = case["path"].split("?")[0].rsplit("/", 1)[0] + "/" + action.removeprefix("./")
+        values = {}
+        for name, (kind, filled) in form["fields"].items():
+            if not dast.PART.fullmatch(name) or kind in ("file", "submit", "button", "image", "reset"):
+                continue
+            if kind in ("hidden", "select", "radio", "checkbox") and filled is not None:
+                if filled == "":
+                    values[name] = ""
+                elif dast.TAKEN.fullmatch(filled):
+                    slot = f"g{number}f{len(takes)}"
+                    tag = "select" if kind == "select" else "input"
+                    pattern = (rf"(?s)<select[^>]*\bname=[\"']{re.escape(name)}[\"'][^>]*>.*?<option[^>]*\bvalue=[\"']([^\"']+)[\"']" if tag == "select"
+                               else rf"<input(?=[^>]*\bname=[\"']{re.escape(name)}[\"'])[^>]*\bvalue=[\"']([^\"']+)[\"']")
+                    if len(pattern) <= 256:
+                        takes[slot] = {"body": pattern}
+                        values[name] = "{" + slot + "}"
+            elif kind not in ("hidden", "select", "radio", "checkbox"):
+                values[name] = FILLS.get(kind, "dast-{run}")
+        if not values:
+            continue
+        sent = {"id": f"g{number}-{index}", **({"session": case["session"]} if "session" in case else {}),
+                **{key: case[key] for key in ("headers", "headers_env") if key in case},
+                "requires": [copy["id"]], "expect_status": [200, 201, 202, 204, 301, 302, 303]}
+        if form["method"] == "post":
+            sent.update({"method": "POST", "path": action, "form": values})
+        else:
+            sent["path"] = action.split("?")[0] + "?" + "&".join(f"{quote(name, safe='')}={quote(value, safe='{}@')}" for name, value in values.items())
+        sends.append(sent)
+    if takes:
+        copy["take"] = takes
+    return ([copy] + sends) if sends else []
+
+
+def form_plans(out, where):
+    """Plans that send the forms each identity was shown, one pass over every run under the out folder."""
+    plans, pages, made, seen = [], 0, 0, set()
+    for report in sorted(coverage.reports(out)):
+        source, har = report.parent / "private" / "plan.json", report.parent / "private" / "traffic.har"
+        if not source.is_file() or not har.is_file():
+            continue
+        plan = json.loads(source.read_text())
+        cases = {case["id"]: case for case in plan["cases"]}
+        bodies = {}
+        for entry in json.loads(har.read_text())["log"]["entries"]:
+            content = entry["response"].get("content", {})
+            if "html" in content.get("mimeType", "") and content.get("text"):
+                text = content["text"]
+                bodies[entry.get("comment")] = base64.b64decode(text).decode("utf-8", "replace") if content.get("encoding") == "base64" else text
+        chosen, extra = [], []
+        for row in json.loads(report.read_text())["cases"]:
+            case = cases.get(row["id"])
+            if (made >= FORMS or not case or row.get("state") != "pass" or not 200 <= row.get("status", 0) < 300 or case.get("method", "GET") != "GET"
+                    or row["id"] not in bodies or {"witness", "parallel", "session_token"} & case.keys()):
+                continue
+            made_here = form_cases(case, bodies[row["id"]], row["status"], len(seen))
+            sends = made_here[1:]
+            shapes = [(case.get("session"), item.get("method", "GET"), item["path"].split("?")[0], tuple(sorted(item.get("form", {})))) for item in sends]
+            if not sends or all(shape in seen for shape in shapes):
+                continue
+            seen.update(shapes)
+            needs = case.get("requires", [])
+            base = cut(plan, chosen + needs)
+            if extra and len(base["cases"]) + len(extra) + len(made_here) > dast.LOCAL_CASES:
+                plans.append(write_forms(where, cut(plan, chosen), extra))
+                chosen, extra = [], []
+                base = cut(plan, needs)
+            if accepted(base, extra + made_here):
+                chosen, extra = chosen + [item for item in needs if item not in chosen], extra + made_here
+                pages, made = pages + 1, made + len(sends)
+        if extra:
+            plans.append(write_forms(where, cut(plan, chosen), extra))
+    return plans, pages, made
+
+
+def write_forms(where, whole, extra):
+    name = where / f"forms-{len(list(where.glob('forms-*.json'))) + 1:02}.json"
+    name.write_text(json.dumps({**whole, "cases": whole["cases"] + extra}, indent=1))
+    return str(name)
+
+
 def main(argv):
     if len(argv) == 3 and argv[1] == "--triage":
         found = triage(argv[2])
         counts = {signal: sum(row["signal"] == signal for row in found) for signal in ("acted", "crossed", "interpreter", "status", "app-wide answer", "breaks on any change")}
         print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "crossed", "interpreter", "status")][:40]}, indent=1))
         return 0
+    if len(argv) == 4 and argv[1] == "--forms":
+        where = Path(argv[3])
+        where.mkdir(parents=True, exist_ok=True)
+        plans, pages, made = form_plans(argv[2], where)
+        print(json.dumps({"plans": plans, "pages": pages, "forms": made}))
+        return 0 if plans else 2
     if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--max"):
         print(__doc__, file=sys.stderr)
         return 2
