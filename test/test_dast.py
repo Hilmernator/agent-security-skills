@@ -3,6 +3,7 @@ import hashlib
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import base64
 import json
 import os
 from pathlib import Path
@@ -922,6 +923,25 @@ class DastTests(unittest.TestCase):
         broken = ({"form": {}}, {"form": {"a": ["b"]}}, {"form": {"a": "b"}, "json": {"a": 1}}, {"form": {"a": "{nobody}"}}, {"multipart": {"f": {"filename": "a/b", "text": "x"}}},
                   {"multipart": {"f": {"filename": "a", "content_type": "text/html\r\nX: y", "text": "x"}}}, {"multipart": {'f"': "x"}}, {"multipart": {"f": "x"}, "form": {"a": "b"}},
                   {"form": {"a": "b"}, "method": "GET"})
+        for number, fields in enumerate(broken):
+            with self.subTest(change=number), self.assertRaises(ValueError):
+                dast.validate_plan({"target": target, "cases": [{"id": "bad", "path": "/x", "method": "POST", "expect_status": [200], **fields}]}, writes=True)
+
+    def test_a_raw_body_is_sent_byte_for_byte_with_its_own_type(self):
+        server, target = self.server(Flow)
+        pack = b"0094" + bytes(range(256)) + b"PACK\x00\x00\x00\x02"  # a protocol body that is no form, JSON or text: a Git push, an LFS object
+        plan = {"target": target, "cases": [{"id": "push", "path": "/x", "method": "POST", "expect_status": [200],
+                                             "raw": {"base64": base64.b64encode(pack).decode(), "content_type": "application/x-git-receive-pack-request"}}]}
+        with patch.object(dast, "INTERVAL", 0):
+            with self.assertRaises(ValueError):
+                dast.validate_plan(plan)  # it changes state
+            rows, har = dast.capture(plan, writes=True)
+        self.assertEqual([row["state"] for row in rows], ["pass"])
+        self.assertEqual(server.writes[-1], ("/x", "application/x-git-receive-pack-request", pack))
+        self.assertEqual(base64.b64decode(har["log"]["entries"][0]["request"]["postData"]["text"]), pack)
+        broken = ({"raw": {"base64": "not base64!", "content_type": "a/b"}}, {"raw": {"base64": "AAAA", "content_type": "a/b\r\nX: y"}},
+                  {"raw": {"base64": "AAAA"}}, {"raw": {"base64": "AAAA", "content_type": "a/b"}, "form": {"a": "b"}},
+                  {"raw": {"base64": "AAAA", "content_type": "a/b"}, "method": "GET"}, {"raw": {"base64": "", "content_type": "a/b"}})
         for number, fields in enumerate(broken):
             with self.subTest(change=number), self.assertRaises(ValueError):
                 dast.validate_plan({"target": target, "cases": [{"id": "bad", "path": "/x", "method": "POST", "expect_status": [200], **fields}]}, writes=True)

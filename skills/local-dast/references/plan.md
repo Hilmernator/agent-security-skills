@@ -109,6 +109,7 @@ One kind of `POST` counts as a read and needs no flag: a case whose whole `json`
 - `json_env`: top-level body fields whose values come from `DAST_` environment variables, for a test account's password. The same rules as `headers_env` apply.
 - `form` and `form_env`: the same two, sent as `application/x-www-form-urlencoded`: a sign-in form, an OAuth token or consent endpoint, an SSO callback. A value is a text or a whole number, and a value that is `{name}` and nothing else is filled from a `take`.
 - `multipart`: fields sent as `multipart/form-data`, for an upload. A text that is `{name}` and nothing else is filled from a `take`. A field is a text, or a file: `{"filename": "note.html", "content_type": "text/html", "text": "<b>synthetic</b>"}`. Small text files only; no binary content.
+- `raw`: a body no other field can carry, sent byte for byte: `{"base64": "...", "content_type": "application/x-git-receive-pack-request"}`. Use it for a protocol over HTTP whose body is binary or framed: a Git push over smart HTTP (`git-receive-pack`), an LFS object upload, a protobuf or gRPC-web call. Build the body with the protocol's own tool on a throwaway copy (for a push, `git pack-objects` and the pkt-line commands; for LFS, the object's bytes) and encode it; 64 KiB at most. Nothing in it is filled from a `take`. In the HAR a body that is not text is kept in base64.
 
 A case sends one kind of body. A `Content-Type` given in `headers_env` replaces the one the body would get, which is how to ask whether the app takes a JSON body sent as `text/plain`.
 

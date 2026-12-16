@@ -160,7 +160,7 @@ def acts(path):
 FETCHED = ["ami-id", "instance-id"]  # with SIGNS, the 20 a check may list
 # A write that ends the session or changes how it signs in: varied, it signs the run's identity out for every later case.
 ENDS = re.compile(r"log_?out|sign_?out|password|passwd|two_factor|2fa|/delete\b|/leave\b", re.I)
-KEPT = {"id", "path", "method", "headers", "headers_env", "json", "json_env", "form", "form_env", "multipart", "session", "requires", "timeout"}
+KEPT = {"id", "path", "method", "headers", "headers_env", "json", "json_env", "form", "form_env", "multipart", "raw", "session", "requires", "timeout"}
 
 
 HREF = re.compile(r"""href=["']([^"'#<>\s]{1,300})""", re.I)

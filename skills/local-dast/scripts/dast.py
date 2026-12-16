@@ -43,7 +43,7 @@ MAX_CASES, MAX_BODY, MAX_SENT = 50, 8 * 1024 * 1024, 64 * 1024  # a single-page 
 LOCAL_CASES = 100  # a disposable instance on loopback takes twice the requests, and twice the time, of a deployed one
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 READS = ("GET", "HEAD", "OPTIONS")  # methods that send no body and change nothing
-OPTIONAL = {"headers", "headers_env", "expect_json", "requires", "after", "method", "json", "json_env", "form", "form_env", "multipart", "session", "expect_text", "forbid_text",
+OPTIONAL = {"headers", "headers_env", "expect_json", "requires", "after", "method", "json", "json_env", "form", "form_env", "multipart", "raw", "session", "expect_text", "forbid_text",
             "expect_headers", "forbid_headers", "session_token", "same_as", "like", "take", "expect_canary", "forbid_canary", "policy", "witness", "timeout", "parallel", "at_most", "about", "scan"}
 # What a refusal looks like when a case does not say: the statuses a replay under another identity (denied_to) must get.
 DENIED = [401, 403, 404]
@@ -151,6 +151,9 @@ def sent_body(case, absent=None):
     if "form" in case or "form_env" in case:
         data = {**case.get("form", {}), **{key: env_value(variable, absent) for key, variable in case.get("form_env", {}).items()}}
         return urlencode(data).encode(), "application/x-www-form-urlencoded"
+    if "raw" in case:
+        # A body no form, JSON or text field can carry (a Git push, an LFS object), given as base64 and sent byte for byte.
+        return base64.b64decode(case["raw"]["base64"], validate=True), case["raw"]["content_type"]
     if "multipart" in case:
         # ponytail: the boundary is a hash of the parts, not checked against their text; a part that holds it breaks the body. Check when a real upload needs it.
         boundary = hashlib.sha256(json.dumps(case["multipart"], sort_keys=True).encode()).hexdigest()[:32]
@@ -624,13 +627,22 @@ def check_plan(plan, writes, remote, policy, absent, seen):
         if changes_state(case) and not writes:
             raise ValueError("State-changing cases run only with --allow-writes")
         whole_list = isinstance(case.get("json"), list) and bool(case["json"]) and "json_env" not in case  # a bulk route's body
+        if "raw" in case:
+            raw = case["raw"]
+            try:
+                good = (isinstance(raw, dict) and set(raw) == {"base64", "content_type"} and isinstance(raw["content_type"], str)
+                        and bool(MEDIA.fullmatch(raw["content_type"])) and isinstance(raw["base64"], str) and bool(base64.b64decode(raw["base64"], validate=True)))
+            except ValueError:
+                good = False
+            if not good or method in READS:
+                raise ValueError("raw is {base64, content_type}: a nonempty body in base64 and its media type, on a state-changing case")
         for field in ("json", "json_env", "form", "form_env", "multipart"):
             # An empty JSON object is a body some routes take (a trigger, an action with defaults); an empty form or list is a mistake.
             if field in case and not (field == "json" and method not in READS and (whole_list or case[field] == {})) and (
                     method in READS or not isinstance(case[field], dict) or not case[field] or any(not isinstance(key, str) for key in case[field])):
                 raise ValueError("json, form and multipart bodies must be objects on a state-changing case, nonempty but for json; json may also be a nonempty list, without json_env")
-        if sum(bool(group & case.keys()) for group in ({"json", "json_env"}, {"form", "form_env"}, {"multipart"})) > 1:
-            raise ValueError("A case sends one kind of body: json, form or multipart")
+        if sum(bool(group & case.keys()) for group in ({"json", "json_env"}, {"form", "form_env"}, {"multipart"}, {"raw"})) > 1:
+            raise ValueError("A case sends one kind of body: json, form, multipart or raw")
         if any(not PART.fullmatch(key) for field in ("form", "form_env", "multipart") for key in case.get(field, {})) or any(
                 not isinstance(value, (str, int)) or isinstance(value, bool) for value in case.get("form", {}).values()):
             raise ValueError("A form field has a plain name and a text or whole-number value")
@@ -743,7 +755,10 @@ def har_entry(target, case, status, headers, body, sent, payload=None):
     def fields(items):
         return [{"name": key, "value": value} for key, value in items]
     kind = next((value for key, value in sent.items() if key.lower() == "content-type"), "application/json")
-    posted = {"postData": {"mimeType": kind, "text": payload.decode("utf-8")}} if payload is not None else {}
+    try:
+        posted = {"postData": {"mimeType": kind, "text": payload.decode("utf-8")}} if payload is not None else {}
+    except UnicodeDecodeError:  # a raw body that is not text: kept whole, in base64
+        posted = {"postData": {"mimeType": kind, "text": base64.b64encode(payload).decode("ascii"), "_encoding": "base64"}}
     return {
         "startedDateTime": datetime.now(timezone.utc).isoformat(), "time": 0, "comment": case["id"],
         "request": {"method": case.get("method", "GET"), "url": target + case["path"], "httpVersion": "HTTP/1.1",
