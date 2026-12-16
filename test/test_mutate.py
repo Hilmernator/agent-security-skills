@@ -261,6 +261,31 @@ class Site(Shop):
         return self.answer(404, "no such page")
 
 
+class Club(Shop):
+    """A nickname bob saves on his profile, shown to him escaped and to the admin, on a page of the admin's own, as written."""
+
+    def who(self):
+        found = re.search(r"sid=(bob|alice)", self.headers.get("Cookie", ""))
+        return found and found.group(1)
+
+    def do_GET(self):
+        user, nick = self.who(), getattr(self.server, "nick", "none")
+        if self.path == "/profile" and user == "bob":
+            return self.answer(200, f'<html><form method="post" action="/profile"><input name="nickname" value="{html.escape(nick)}"></form></html>')
+        if self.path == "/admin/users" and user == "alice":
+            return self.answer(200, f"<html><table><tr><td>bob</td><td>{nick}</td></tr></table></html>")
+        return self.answer(404 if user else 302, "no")
+
+    def do_POST(self):
+        if self.path == "/login":
+            sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            return self.answer(200, "welcome", [("Set-Cookie", f"sid={sent.get('user')}; Path=/")]) if sent.get("user") in ("bob", "alice") else self.answer(401, "no")
+        if self.path == "/profile" and self.who() == "bob":
+            self.server.nick = parse_qs(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()).get("nickname", [""])[0]
+            return self.answer(302, "", [("Location", "/profile")])
+        return self.answer(403, "no")
+
+
 class MutateTests(unittest.TestCase):
     def setUp(self, handler=Shop):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -622,6 +647,29 @@ class MutateTests(unittest.TestCase):
         (self.out / "forms").mkdir()
         forms = mutate.form_plans(str(self.out / "runs"), self.out / "forms")[0]
         self.assertIn("/p2", {case["path"] for name in forms for case in json.loads(Path(name).read_text())["cases"] if case.get("method") == "POST"})
+
+    def test_a_value_one_identity_stores_is_followed_to_the_page_another_identity_reads_it_on(self):
+        self.doCleanups()
+        self.setUp(Club)
+        plan = {"target": self.target, "cases": [
+            {"id": "bob-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
+            {"id": "bob-profile", "path": "/profile", "session": "bob", "expect_status": [200]},
+            {"id": "bob-save", "method": "POST", "path": "/profile", "session": "bob", "form": {"nickname": "dast-{run}"}, "expect_status": [302]},
+            {"id": "alice-in", "method": "POST", "path": "/login", "session": "alice", "json": {"user": "alice"}, "expect_status": [200]},
+            {"id": "alice-users", "path": "/admin/users", "session": "alice", "expect_status": [200]}]}
+        with patch.object(dast, "INTERVAL", 0):
+            dast.run(plan, writes=True, out=self.out / "runs")
+        for step in ("--sweep", "--sweep-read", "--stored"):
+            with patch("sys.stdout") as printed:
+                mutate.main(["mutate.py", step, str(self.out / "runs"), str(self.out / step.strip("-"))])
+            told = json.loads("".join(call.args[0] for call in printed.write.call_args_list if call.args[0].strip()))
+            for name in told["plans"]:
+                with patch.object(dast, "INTERVAL", 0):
+                    dast.run(json.loads(Path(name).read_text()), writes=True, out=self.out / "runs")
+        # the marker bob stored showed on the admin's page, so each kind of value went there, and the markup came back as written
+        rows = [row for row in mutate.triage(self.out / "runs") if re.match(r"s\d+-", row["case"])]
+        self.assertIn(("/admin/users", "acted", "markup"), {(row["path"], row["signal"], row["case"].split("-")[1]) for row in rows}, rows)
+        self.assertFalse(any(row["path"] == "/profile" and row["signal"] == "acted" for row in rows), rows)  # bob's own page escapes it
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):

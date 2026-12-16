@@ -58,6 +58,15 @@ following links, and with them the forms `--forms` sends. Never a sign-out, a li
 something (delete, remove, disable, reset, cancel, run, ...), a static file or another host. Prints {"plans": [...],
 "pages": N}.
 
+    mutate.py --sweep | --sweep-read | --stored <out folder> <plans folder>
+
+Where a stored value is shown. `--sweep` sends each write that worked again with a token of its own in each text field
+(`sw<n>f<k>` and the run's tag); `--sweep-read` reads, as each identity, every HTML page it got (150 at most, 900 in all); `--stored`
+finds the tokens on the pages read and, for each field and each page and identity it showed to, another identity's page
+first, sends the field again with markup, links, expressions, a path, a quote and a command, each followed by that page
+read as that identity (`s<m>-<kind>-r`), which must not show what the value would make. --triage ranks those reads with the
+other variants. Each prints {"plans": [...], and the writes, pages or places it found}.
+
     mutate.py --matrix <out folder> <plans folder>
 
 Each write an identity made that worked, sent again as every other identity the runs signed in as (5 at most, without a
@@ -199,7 +208,7 @@ def views(plan, report, bodies=None):
 
 
 SINCE = 0.0  # --newer-than: only the runs made after this time are varied; ids and values are still read from every run
-VARIANT = re.compile(r"(?:[mdcxfw]\d+-|seen-|mx\d+[b-h]-)")  # the cases this script wrote: varied once, never again
+VARIANT = re.compile(r"(?:[mdcxfws]\d+-|sw\d+-|sr\d+-|st\d+-|seen-|mx\d+[b-h]-)")  # the cases this script wrote: varied once, never again
 
 
 def fresh(out):
@@ -912,10 +921,10 @@ def triage(out):
             name = row["id"]
             if re.fullmatch(r"w\d+-[a-h]-r\d*", name):
                 continue
-            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h|n)-[a-z]+\Z|[dc]\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z", name):
+            if row.get("state") != "assertion-failed" or not re.match(r"m\d+-(\d+|h|n)-[a-z]+\Z|[dc]\d+-|seen-|f\d+-\d+-[a-z]+-fire\d\Z|x\d+-\d+-[a-z]+\Z|s\d+-[a-z]+-r\Z", name):
                 continue
             body = bodies.get(name, "")
-            marks = ([mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-m\d+-\d+-markup>", body) else [])
+            marks = ([mark for mark in ACTED if mark in body] + (["markup"] if re.search(r"<dast-(?:m\d+-\d+|s\d+)-markup>", body) else [])
                      + (["link"] if any(link in body for link in LINKS) else []))
             words = [word for word in SIGNS if word in body and word not in ACTED]
             case = cases.get(name, {})
@@ -1117,7 +1126,7 @@ def write_forms(where, whole, extra):
 AUTH = ("authorization", "cookie", "x-api-key", "private-token")
 CSRF = re.compile(r"csrf|xsrf|token|authenticity|nonce|verif", re.I)
 DELETES = re.compile(r"/(?:delete|remove|destroy)\b", re.I)
-SKIP = re.compile(r"(?:[mdcxfrw]\d+-|seen-|mx\d+-)")
+SKIP = re.compile(r"(?:[mdcxfrws]\d+-|sw\d+-|sr\d+-|st\d+-|seen-|mx\d+-)")
 OTHERS = 5  # identities a write is sent again as, anonymous included
 MATRIX = 150  # writes, those whose path names settings, members, roles, keys and the like first
 WEIGHTY = re.compile(r"setting|admin|permission|role|member|collaborat|team|token|key|hook|protect|grant|access|owner|transfer|visib|share|delete|remove", re.I)
@@ -1323,6 +1332,162 @@ def crawl_plans(out, where):
     return plans, sum(len(json.loads(Path(name).read_text())["cases"]) for name in plans)
 
 
+# The stored-value sweep. A value one identity stores is often shown somewhere else: on an admin's list, another user's
+# page, a report's preview. `--sweep` sends each write again with a token of its own in each text field (`sw<n>f<k>` and the
+# run's tag); `--sweep-read` reads, as each identity, every page it got; `--stored` finds the tokens on those pages and, for
+# each field and each page and identity it showed to, sends the field again with each kind of value and reads that page
+# as that identity (`s<m>-<kind>-r`), which must not show what the value would make.
+TOKEN = re.compile(r"sw(\d+)f(\d+)[0-9a-f]{6}")
+SWEEP, SWEEP_READS, STORED = 120, 150, 120  # writes given tokens, pages each identity reads, and places a token showed
+SWEEP_ALL = 900  # pages read in all, across identities
+STORED_KINDS = ("markup", "scheme", "expr", "concat", "path", "quote", "cmd")
+
+
+def as_who(spec, target, prefix):
+    """(chain of cases, session, credential headers) for asking as an identity, or None when it cannot be asked there."""
+    if spec[0] == "anonymous":
+        return [], None, {}
+    if spec[0] == "headers":
+        return [], None, spec[1]
+    source, first = spec[1], spec[2]
+    if source["target"] != target:
+        return None
+    whole = cut(source, [first])["cases"]
+    chain = renamed(whole, prefix)
+    return chain, chain[[item["id"] for item in whole].index(first)]["session"], {}
+
+
+def asking(case, session, headers):
+    """case as the identity: its session or its credential."""
+    return {**case, **({"session": session} if session else {}), **({"headers_env": headers} if headers else {})}
+
+
+def sweep_plans(out, where):
+    """Plans that send each write again with a token in each text field; (plans, writes)."""
+    runs, _, _, _ = gather(out)
+    groups, seen, number = [], set(), 0
+    for plan, cases, rows, sent, tag in reversed(runs):
+        chosen = []
+        for name, method, status, _, _, _ in sent:
+            case, row = cases.get(name), rows.get(name, {})
+            if (not case or method == "GET" or SKIP.match(name) or row.get("state") != "pass" or not 200 <= (status or 0) < 400
+                    or {"witness", "parallel", "session_token", "multipart", "raw"} & case.keys() or signs_in(plan, case) or name in sign_ins(plan)
+                    or ENDS.search(case["path"]) or DELETES.search(case["path"]) or method == "DELETE"):
+                continue
+            shape = (method, re.sub(r"/[0-9]+(?=/|$)|\{[a-z][a-z0-9_]*\}", "/x", case["path"].split("?")[0]), tuple(sorted(case.get("form", {}))),
+                     tuple(sorted(case.get("json", {}) if isinstance(case.get("json"), dict) else [])))
+            own = signed_in_as(plan, case)
+            fields = [(place, key) for place, key, value in parameters(case) if place in ("form", "json", "query") and isinstance(value, str)
+                      and not (isinstance(key, str) and CSRF.search(key)) and not dast.WHOLE.match(value) and value not in own
+                      and not (ACCOUNT_PAGE.search(case["path"]) and ACCOUNT_FIELD.fullmatch(str(key)))
+                      and ("{run}" in value or TEXTY.search(str(key if isinstance(key, str) else key[-1])))]
+            if shape in seen or not fields or number >= SWEEP:
+                continue
+            seen.add(shape)
+            marked_case = {key: item for key, item in case.items() if key in KEPT}
+            for k, (place, key) in enumerate(fields[:9]):
+                marked_case = changed(marked_case, place, key, f"sw{number}f{k}{{run}}")
+            chosen.append((case, {**marked_case, "id": f"sw{number}-0", "expect_status": ANY_STATUS, "after": [case["id"]]}))
+            number += 1
+        if chosen:
+            groups.append((plan, chosen))
+    plans = []
+    for plan, chosen in groups:
+        while chosen:
+            take, chosen = chosen[:30], chosen[30:]
+            base = cut(plan, [case["id"] for case, _ in take])
+            extra = [item for _, item in take if accepted(base, [item])]
+            if extra:
+                name = where / f"sweep-{len(plans) + 1:02}.json"
+                name.write_text(json.dumps({**base, "cases": base["cases"] + extra}, indent=1))
+                plans.append(str(name))
+    return plans, number
+
+
+def sweep_read_plans(out, where):
+    """Plans that read, as each identity, every page it got; (plans, pages)."""
+    runs, people, _, _ = gather(out)
+    got = {}
+    for plan, cases, rows, sent, tag in runs:
+        for name, method, status, headers, text, path in sent:
+            case = cases.get(name)
+            kind = next((value for key, value in headers if key.lower() == "content-type"), "")
+            if (case and method == "GET" and status == 200 and "html" in kind and not re.match(r"sr\d+-", name)
+                    and not RISKY.search(path) and not ENDS.search(path) and not STATIC.search(path.split("?")[0])):
+                got.setdefault((identity(plan, case), plan["target"]), []).append(path)
+    plans = []
+    total = 0
+    for (who, target), paths in sorted(got.items(), key=lambda item: -len(set(item[1]))):  # the identities that got the most pages first
+        spec = ("anonymous",) if who == "anonymous" else people.get(who)
+        if total >= SWEEP_ALL:
+            break
+        asked_as = as_who(spec, target, f"sr{len(plans)}") if spec else None
+        if not asked_as:
+            continue
+        chain, session, headers = asked_as
+        number, cases = len(plans), []
+        for index, path in enumerate(list(dict.fromkeys(paths))[:min(SWEEP_READS, SWEEP_ALL - total)]):
+            case = asking({"id": f"sr{number}-{index}", "path": path, "expect_status": SEEN}, session, headers)
+            if accepted({"target": target, "cases": chain}, cases + [case]):
+                cases.append(case)
+        total += len(cases)
+        for start in range(0, len(cases), dast.LOCAL_CASES - len(chain) - 1):
+            name = where / f"read-{len(plans) + 1:02}.json"
+            name.write_text(json.dumps({"target": target, "cases": chain + cases[start:start + dast.LOCAL_CASES - len(chain) - 1]}, indent=1))
+            plans.append(str(name))
+    return plans, sum(1 for name in plans for case in json.loads(Path(name).read_text())["cases"] if case["id"].startswith("sr"))
+
+
+def stored_plans(out, where):
+    """Plans that send each field whose token showed on a page again with each kind of value, and read that page as the
+    identity it showed to; (plans, places)."""
+    runs, people, _, _ = gather(out)
+    writes, places = {}, {}
+    for plan, cases, rows, sent, tag in runs:
+        for case in plan["cases"]:
+            found = re.fullmatch(r"sw(\d+)-0", case["id"])
+            if found:
+                writes[int(found.group(1))] = (plan, case)
+    for plan, cases, rows, sent, tag in runs:
+        for name, method, status, _, text, path in sent:
+            case = cases.get(name)
+            if not case or method != "GET" or status != 200:
+                continue
+            for n, k in {(int(a), int(b)) for a, b in TOKEN.findall(text)}:
+                if n in writes:
+                    places.setdefault((n, k, path, identity(plan, case), plan["target"]), case)
+    plans = []
+    order = sorted(places, key=lambda place: place[3] == identity(*writes[place[0]]))  # another identity's page first
+    for m, (n, k, path, who, target) in enumerate(order[:STORED]):
+        plan, write = writes[n]
+        field = next(((place, key, value) for place, key, value in parameters(write) if value == f"sw{n}f{k}{{run}}"), None)
+        reader = places[(n, k, path, who, target)]
+        if not field or plan["target"] != target:
+            continue
+        base = cut(plan, [write["id"]])
+        if who == identity(plan, write):
+            chain, session, headers = [], reader.get("session") if reader.get("session") in {item.get("session") for item in base["cases"]} else write.get("session"), {}
+            headers = {key: item for key, item in write.get("headers_env", {}).items() if key.lower() in AUTH}
+        else:
+            spec = ("anonymous",) if who == "anonymous" else people.get(who)
+            asked_as = as_who(spec, target, f"st{m}") if spec else None
+            if not asked_as:
+                continue
+            chain, session, headers = asked_as
+        cases = list(chain)
+        for kind in STORED_KINDS:
+            tag = f"s{m}-{kind}"
+            make, words = KINDS[kind]
+            cases.append({**changed({key: item for key, item in write.items() if key in KEPT}, field[0], field[1], make("dast", tag)),
+                          "id": tag, "expect_status": ANY_STATUS})
+            cases.append(asking({"id": f"{tag}-r", "path": path, "expect_status": [200], "forbid_text": words(tag), "after": [tag]}, session, headers))
+        if accepted(base, cases):
+            name = where / f"stored-{len(plans) + 1:02}.json"
+            name.write_text(json.dumps({**base, "cases": base["cases"] + cases}, indent=1))
+            plans.append(str(name))
+    return plans, len(places)
+
+
 def matrix_plans(out, where):
     """Plans that send each write again as each other identity; (plans, writes, counts)."""
     runs, people, pages, _ = gather(out)
@@ -1463,6 +1628,13 @@ def main(argv):
         print(json.dumps({"counts": counts, "first": [row for row in found if row["signal"] in ("acted", "crossed", "interpreter", "status")][:40],
                           **({"took_effect": effects[:80]} if effects else {})}, indent=1))
         return 0
+    for flag, make in (("--sweep", sweep_plans), ("--sweep-read", sweep_read_plans), ("--stored", stored_plans)):
+        if len(argv) == 4 and argv[1] == flag:
+            where = Path(argv[3])
+            where.mkdir(parents=True, exist_ok=True)
+            plans, count = make(argv[2], where)
+            print(json.dumps({"plans": plans, {"--sweep": "writes", "--sweep-read": "pages", "--stored": "places"}[flag]: count}))
+            return 0 if plans else 2
     if len(argv) == 4 and argv[1] == "--crawl":
         where = Path(argv[3])
         where.mkdir(parents=True, exist_ok=True)
