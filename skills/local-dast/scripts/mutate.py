@@ -377,7 +377,9 @@ ACCOUNT_FIELD = re.compile(r"user_?name|login|e_?mail|name|full_?name", re.I)
 
 def signed_in_as(plan, case):
     """The values the sign-in of case's session sent, but its password: the account's name or address."""
-    sign_in = next((item for item in plan["cases"] if "session" in item and item["session"] == case.get("session")), None)
+    own = [item for item in plan["cases"] if "session" in item and item["session"] == case.get("session")]
+    # the session's sign-in: its first write or token request (a form app's session opens with the sign-in page), else its first case
+    sign_in = next((item for item in own if item.get("method", "GET") != "GET" or "session_token" in item), own[0] if own else None)
     if not sign_in or sign_in is case:
         return set()
     sent = {**(sign_in.get("form") or {}), **(sign_in.get("json") if isinstance(sign_in.get("json"), dict) else {})}
@@ -571,16 +573,22 @@ def identity(plan, case):
     session = case.get("session")
     if not session:
         return "anonymous"
+    # the cases of the session up to its sign-in (a form app's session opens with the sign-in page, a GET, before it)
     for case in plan["cases"]:
-        if case.get("session") == session:
-            for body in (case.get("json"), case.get("form")):
-                if isinstance(body, dict):
-                    for key, value in body.items():
-                        if USERISH.search(key) and isinstance(value, str) and not value.startswith("{"):
-                            return value.lower()
-            variables = sorted({*case.get("headers_env", {}).values(), *case.get("form_env", {}).values(), *case.get("json_env", {}).values()})
-            return "+".join(variables) if variables else re.sub(r"[0-9]+\Z", "", session)
-    return session
+        if case.get("session") != session:
+            continue
+        for body in (case.get("json"), case.get("form")):
+            if isinstance(body, dict):
+                for key, value in body.items():
+                    if USERISH.search(key) and isinstance(value, str) and not value.startswith("{"):
+                        return value.lower()
+        variables = sorted({*case.get("headers_env", {}).values(), *case.get("form_env", {}).values(), *case.get("json_env", {}).values()})
+        if variables:
+            return "+".join(variables)
+        if case.get("method", "GET") != "GET" or "session_token" in case:
+            break
+    # a session this script copied from a plan of the run's keeps the run's name after its prefixes
+    return re.sub(r"[0-9]+\Z", "", re.sub(r"\A(?:(?:mx\d+[b-h]|k\d+|sr\d+|st\d+|mutant)-)+", "", session))
 
 
 def idlike(value):
@@ -1308,21 +1316,14 @@ def crawl_plans(out, where):
         if not fresh_links:
             continue
         number = len(plans)
-        chain, session, headers = [], None, {}
-        if spec[0] == "headers":
-            headers = spec[1]
-        elif spec[0] == "session":
-            if spec[1]["target"] != target:
-                continue
-            source, first = spec[1], spec[2]
-            whole = cut(source, [first])["cases"]
-            chain = renamed(whole, f"k{number}")
-            session = chain[[item["id"] for item in whole].index(first)]["session"]
+        asked_as = as_who(spec, target, f"k{number}")
+        if not asked_as:
+            continue
+        chain, session, headers, sign_in = asked_as
         base = {"target": target, "cases": chain}
         cases = []
         for index, link in enumerate(fresh_links):
-            case = {"id": f"k{number}-{index}", "path": link, "expect_status": SEEN, **({"session": session} if session else {}),
-                    **({"headers_env": headers} if headers else {})}
+            case = asking({"id": f"k{number}-{index}", "path": link, "expect_status": SEEN}, session, headers, sign_in)
             if accepted(base, cases + [case]):
                 cases.append(case)
         if cases:
@@ -1346,20 +1347,23 @@ STORED_KINDS = ("markup", "scheme", "expr", "concat", "path", "quote", "cmd")
 def as_who(spec, target, prefix):
     """(chain of cases, session, credential headers) for asking as an identity, or None when it cannot be asked there."""
     if spec[0] == "anonymous":
-        return [], None, {}
+        return [], None, {}, None
     if spec[0] == "headers":
-        return [], None, spec[1]
+        return [], None, spec[1], None
     source, first = spec[1], spec[2]
     if source["target"] != target:
         return None
     whole = cut(source, [first])["cases"]
     chain = renamed(whole, prefix)
-    return chain, chain[[item["id"] for item in whole].index(first)]["session"], {}
+    signed = chain[[item["id"] for item in whole].index(first)]
+    return chain, signed["session"], {}, signed["id"]
 
 
-def asking(case, session, headers):
-    """case as the identity: its session or its credential."""
-    return {**case, **({"session": session} if session else {}), **({"headers_env": headers} if headers else {})}
+def asking(case, session, headers, sign_in=None):
+    """case as the identity: its session or its credential. A case of a session requires its sign-in, so that a plan cut
+    from it later (a form found on the page) signs in first."""
+    return {**case, **({"session": session} if session else {}), **({"headers_env": headers} if headers else {}),
+            **({"requires": [sign_in, *case.get("requires", [])]} if sign_in else {})}
 
 
 def sweep_plans(out, where):
@@ -1424,10 +1428,10 @@ def sweep_read_plans(out, where):
         asked_as = as_who(spec, target, f"sr{len(plans)}") if spec else None
         if not asked_as:
             continue
-        chain, session, headers = asked_as
+        chain, session, headers, sign_in = asked_as
         number, cases = len(plans), []
         for index, path in enumerate(list(dict.fromkeys(paths))[:min(SWEEP_READS, SWEEP_ALL - total)]):
-            case = asking({"id": f"sr{number}-{index}", "path": path, "expect_status": SEEN}, session, headers)
+            case = asking({"id": f"sr{number}-{index}", "path": path, "expect_status": SEEN}, session, headers, sign_in)
             if accepted({"target": target, "cases": chain}, cases + [case]):
                 cases.append(case)
         total += len(cases)
@@ -1466,6 +1470,7 @@ def stored_plans(out, where):
             continue
         base = cut(plan, [write["id"]])
         if who == identity(plan, write):
+            sign_in = None
             chain, session, headers = [], reader.get("session") if reader.get("session") in {item.get("session") for item in base["cases"]} else write.get("session"), {}
             headers = {key: item for key, item in write.get("headers_env", {}).items() if key.lower() in AUTH}
         else:
@@ -1473,14 +1478,14 @@ def stored_plans(out, where):
             asked_as = as_who(spec, target, f"st{m}") if spec else None
             if not asked_as:
                 continue
-            chain, session, headers = asked_as
+            chain, session, headers, sign_in = asked_as
         cases = list(chain)
         for kind in STORED_KINDS:
             tag = f"s{m}-{kind}"
             make, words = KINDS[kind]
             cases.append({**changed({key: item for key, item in write.items() if key in KEPT}, field[0], field[1], make("dast", tag)),
                           "id": tag, "expect_status": ANY_STATUS})
-            cases.append(asking({"id": f"{tag}-r", "path": path, "expect_status": [200], "forbid_text": words(tag), "after": [tag]}, session, headers))
+            cases.append(asking({"id": f"{tag}-r", "path": path, "expect_status": [200], "forbid_text": words(tag), "after": [tag]}, session, headers, sign_in))
         if accepted(base, cases):
             name = where / f"stored-{len(plans) + 1:02}.json"
             name.write_text(json.dumps({**base, "cases": base["cases"] + cases}, indent=1))
@@ -1501,7 +1506,8 @@ def matrix_plans(out, where):
                     or {"witness", "parallel", "session_token", "multipart"} & case.keys() or signs_in(plan, case) or name in sign_ins(plan)):
                 continue
             removes = method == "DELETE" or bool(DELETES.search(case["path"]))
-            if not removes and ENDS.search(case["path"]):
+            # a write to the identity's own account sent as another changes only that one's own account, and renames it
+            if not removes and (ENDS.search(case["path"]) or ACCOUNT_PAGE.search(case["path"].split("?")[0]) and "{" not in case["path"].split("?")[0]):
                 continue
             shape = (method, re.sub(r"/[0-9]+(?=/|$)|\{[a-z][a-z0-9_]*\}", "/x", case["path"].split("?")[0]),
                      tuple(sorted(case.get("form", {}))), tuple(sorted(case.get("json", {}) if isinstance(case.get("json"), dict) else [])))

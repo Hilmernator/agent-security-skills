@@ -582,7 +582,9 @@ class MutateTests(unittest.TestCase):
             {"id": "bob-view2", "path": "/cards/{card}", "session": "bob", "requires": ["bob-rename"], "expect_status": [200]},
             {"id": "bob-new2", "method": "POST", "path": "/cards", "session": "bob", "json": {"title": "gone-{run}"}, "take": {"card2": ["id"]}, "expect_status": [201]},
             {"id": "bob-del", "method": "POST", "path": "/cards/{card2}/delete", "session": "bob", "form": {"csrf": "{csrf}", "confirm": "yes"}, "expect_status": [302]},
-            {"id": "bob-gone", "path": "/cards/{card2}", "session": "bob", "requires": ["bob-del"], "expect_status": [404]}]}
+            {"id": "bob-gone", "path": "/cards/{card2}", "session": "bob", "requires": ["bob-del"], "expect_status": [404]},
+            # an identity's own account: sent as another identity it only changes that identity's own, and renames it
+            {"id": "bob-profile", "method": "POST", "path": "/user/settings", "session": "bob", "form": {"csrf": "{csrf}", "full_name": "Bob {run}"}, "expect_status": [302]}]}
         carol = {"target": self.target, "cases": [  # her session opens with the sign-in page, as a form app's does, then signs in
             {"id": "carol-page", "path": "/", "session": "carol", "expect_status": [302]},
             {"id": "carol-in", "method": "POST", "path": "/login", "session": "carol", "json": {"user": "carol"}, "expect_status": [200]},
@@ -626,6 +628,7 @@ class MutateTests(unittest.TestCase):
         self.setUp(Site)
         plan = {"target": self.target, "cases": [
             {"id": "visit", "path": "/about", "expect_status": [200]},
+            {"id": "bob-open", "path": "/about", "session": "bob", "expect_status": [200]},  # a session opens with a page, then signs in
             {"id": "bob-in", "method": "POST", "path": "/login", "session": "bob", "json": {"user": "bob"}, "expect_status": [200]},
             {"id": "bob-home", "path": "/", "session": "bob", "expect_status": [200]}]}
         with patch.object(dast, "INTERVAL", 0):
@@ -646,7 +649,8 @@ class MutateTests(unittest.TestCase):
         self.assertFalse(any("static" in path or "elsewhere" in path for _, path in asked), asked)
         (self.out / "forms").mkdir()
         forms = mutate.form_plans(str(self.out / "runs"), self.out / "forms")[0]
-        self.assertIn("/p2", {case["path"] for name in forms for case in json.loads(Path(name).read_text())["cases"] if case.get("method") == "POST"})
+        sent = [case for name in forms for case in json.loads(Path(name).read_text())["cases"] if case.get("method") == "POST"]
+        self.assertEqual({case["path"] for case in sent}, {"/login", "/p2"})  # the form found by the crawl is sent signed in
 
     def test_a_value_one_identity_stores_is_followed_to_the_page_another_identity_reads_it_on(self):
         self.doCleanups()
@@ -670,6 +674,17 @@ class MutateTests(unittest.TestCase):
         rows = [row for row in mutate.triage(self.out / "runs") if re.match(r"s\d+-", row["case"])]
         self.assertIn(("/admin/users", "acted", "markup"), {(row["path"], row["signal"], row["case"].split("-")[1]) for row in rows}, rows)
         self.assertFalse(any(row["path"] == "/profile" and row["signal"] == "acted" for row in rows), rows)  # bob's own page escapes it
+
+    def test_an_identity_is_named_by_its_sign_in_whatever_page_its_session_opens_with_or_prefix_it_was_copied_under(self):
+        plan = {"target": "http://127.0.0.1:8080", "cases": [
+            {"id": "k0-page", "path": "/login", "session": "k0-bob", "expect_status": [200]},
+            {"id": "k0-in", "method": "POST", "path": "/login", "session": "k0-bob", "form": {"login_username": "bob"}, "form_env": {"login_password": "DAST_BOB"}, "expect_status": [302]},
+            {"id": "k0-home", "path": "/", "session": "k0-bob", "expect_status": [200]},
+            {"id": "sr1-in", "method": "POST", "path": "/login", "session": "sr1-k3-olga", "json": {"token": "{t}"}, "expect_status": [200]},
+            {"id": "sr1-home", "path": "/", "session": "sr1-k3-olga", "expect_status": [200]}]}
+        self.assertEqual(mutate.identity(plan, plan["cases"][2]), "bob")
+        self.assertEqual(mutate.identity(plan, plan["cases"][4]), "olga")
+        self.assertEqual(mutate.signed_in_as(plan, plan["cases"][2]), {"bob"})
 
     def test_nothing_that_worked_means_no_plan(self):
         with patch("sys.stdout"):
