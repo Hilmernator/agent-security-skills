@@ -74,6 +74,9 @@ QUESTIONS = {
     "published-secrets": "a key, password or token the project publishes in its example configuration",
     "tokens": "bearer tokens from an identity provider, an MCP endpoint",
     "key-scope": "an API key or token issued for one thing (a project, a dataset, one API), sent to another",
+    "claimed-value": "a value the app ties to one identity or tenant (an e-mail, a user name, an invitation, a verified domain), claimed by another through every other route that takes it (sign-up, a profile change, accepting an invitation, a reset)",
+    "public-id-reused": "an id another tenant shows in public (a content hash, an attachment or file UUID, an object key in a public page), sent where one's own object takes such an id (attach, link, upload by hash, a body's list of files)",
+    "steering-setting": "one's own setting that steers a flow (a redirect preference, a notification target, a default branch or template), changed and the flow run again",
     # The rows of references/agents.md. An app with no model answers them all at once: {"model": {"why_not": "the app calls no model"}}.
     "model/tool-arguments": "a tool called with another's id, owner or tenant in its arguments",
     "model/tool-files": "a file or shell tool sent outside its folder",
