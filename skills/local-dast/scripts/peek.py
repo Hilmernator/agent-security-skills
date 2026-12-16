@@ -9,7 +9,8 @@ it points to on the app's own origin, or the other origin's host), and
                       items the fields that tell them apart
   for an HTML answer  each form (method, action, field names) and the paths the page links to
 A value is shown only when it is a number, true, false or null, or a short text that could be an id (letters, digits and
-. _ ~ @ - only, at most 40 characters) under a name that does not look like a credential. Everything else is its type and
+. _ ~ @ - only, at most 40 characters, and no run of 32 hex or mixed letters and digits, the shape of a token or a
+digest) under a name that does not look like a credential. Everything else is its type and
 length, so no prose, markup or secret of the answer reaches the conversation. The exceptions are what the app says about
 the request: for a status of 400 or more, or a JSON answer with an error field, `says` holds the start of the reason
 (200 characters, long runs without a space cut out); a page shows its `title` and, as `notices`, up to three messages it
@@ -27,6 +28,9 @@ from urllib.parse import parse_qsl, urlsplit
 
 PLAIN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~@-]{0,39}\Z")
 SECRET = re.compile(r"pass|secret|token|key|auth|cookie|session|hash|salt|sign|credential|otp|code|nonce|csrf|jwt|bearer", re.I)
+# A long run of hex or of mixed letters and digits is a token or a digest by its shape, whatever its field is called
+# (an access token listed under `sha1`); an id the next case needs is shorter or has separators (a UUID).
+RANDOM = re.compile(r"[0-9a-fA-F]{32,}|(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{32,}")
 MAX_FIELDS, MAX_DEPTH, MAX_LINKS, MAX_ITEMS = 60, 6, 80, 30
 
 
@@ -34,7 +38,7 @@ def shown(name, value):
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        return value if PLAIN.fullmatch(value) and not SECRET.search(name) and not SECRET.search(value) else f"<text {len(value)}>"
+        return value if PLAIN.fullmatch(value) and not SECRET.search(name) and not SECRET.search(value) and not RANDOM.search(value) else f"<text {len(value)}>"
     return f"<{type(value).__name__}>"
 
 
@@ -110,7 +114,7 @@ def link(text):
         return None
     if url.scheme or url.netloc or not url.path:
         return None
-    path = "/".join(part if not part or (PLAIN.fullmatch(part) and not SECRET.search(part)) else f"<segment {len(part)}>" for part in url.path.split("/"))
+    path = "/".join(part if not part or (PLAIN.fullmatch(part) and not SECRET.search(part) and not RANDOM.search(part)) else f"<segment {len(part)}>" for part in url.path.split("/"))
     names = [name for name, _ in parse_qsl(url.query, keep_blank_values=True) if PLAIN.fullmatch(name)]
     return path + ("?" + "&".join(f"{name}=" for name in names) if names else "")
 

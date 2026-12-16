@@ -1531,6 +1531,8 @@ class DastTests(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(where))
         with patch.object(dast, "INTERVAL", 0):
             directory, _ = dast.run({"target": target, "cases": [{"id": "doc", "path": "/api/doc", "expect_status": [200]}, {"id": "page", "path": "/page", "expect_status": [200]}]}, out=where)
+        self.assertEqual((peek.shown("sha1", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"), peek.shown("uuid", "2f6c1b0e-6a8f-4e7d-9c3b-1d2e3f4a5b6c"),
+                          peek.shown("id", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6")), ("<text 40>", "2f6c1b0e-6a8f-4e7d-9c3b-1d2e3f4a5b6c", "<text 32>"))
         self.assertEqual(peek.peek(directory, "doc")["json"], {
             "id": "doc-7f3a", "count": 3, "title": "<text 38>", "api_key": "<text 19>", "owner": {"email": "owner@test.invalid", "note": "<text 28>"},
             "items": {"<list>": 2, "<first>": {"id": 41, "token": "<text 6>"}, "<items>": [{"id": 41}, {"id": 42}]}})
