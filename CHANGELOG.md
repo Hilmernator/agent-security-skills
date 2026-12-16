@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: a taken value may hold `;` (a form token bound to the session and the address, `sid:…;ip:…`); it is encoded in a path as before.
 - local-dast: a replayed form sends what the page filled in as it is, and `mutate.py` leaves alone the name or address an identity signs in with where a write sends it again, and the name fields of a settings, profile or account page. A replayed profile form had renamed the test accounts, and every later sign-in failed.
 - local-dast: `probe.py browser` reads a page served under a CSP sandbox (an uploaded file), whose storage cannot be opened; it used to stop with a SecurityError.
 - local-dast: `deepen.py` runs the forms, two passes of `mutate.py` and the triage as one command that stops by itself before a shell's time limit and goes on where it stopped; the runner and `coverage.py` say `deepen: not done` until it has finished. Runs had skipped the mutation step altogether. `mutate.py` no longer varies its own variants again, and `--newer-than` varies only what newer runs added.

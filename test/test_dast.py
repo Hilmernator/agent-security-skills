@@ -1201,9 +1201,10 @@ class DastTests(unittest.TestCase):
 
     def test_a_form_token_with_colons_and_commas_is_taken_and_encoded_in_a_path(self):
         self.assertTrue(dast.TAKEN.fullmatch("sid:5f1e2d3c4b5a,1765432100"))
+        self.assertTrue(dast.TAKEN.fullmatch("sid:5f1e2d3c4b5a,1765432100;ip:9a8b7c6d,1765432100"))  # a token bound to session and address
         self.assertFalse(any(dast.TAKEN.fullmatch(value) for value in ("a/b", "a?b", "../x", ":x", "a b", "a%2Fb")))
-        case = dast.filled({"id": "x", "path": "/r/{tok}?t={tok}", "form": {"__csrf_magic": "{tok}"}}, {"tok": "sid:ab,12"})
-        self.assertEqual((case["path"], case["form"]["__csrf_magic"]), ("/r/sid%3Aab%2C12?t=sid%3Aab%2C12", "sid:ab,12"))
+        case = dast.filled({"id": "x", "path": "/r/{tok}?t={tok}", "form": {"__csrf_magic": "{tok}"}}, {"tok": "sid:ab,12;ip:cd"})
+        self.assertEqual((case["path"], case["form"]["__csrf_magic"]), ("/r/sid%3Aab%2C12%3Bip%3Acd?t=sid%3Aab%2C12%3Bip%3Acd", "sid:ab,12;ip:cd"))
 
     def test_the_runner_names_what_was_wrong_and_http_only_overrides_an_archive(self):
         where = Path(tempfile.mkdtemp())

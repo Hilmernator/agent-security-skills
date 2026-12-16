@@ -60,7 +60,7 @@ NAME = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
 # A taken value fills one path segment: no slash, no leading dot, nothing a URL reads as structure. Long enough for a JWT.
 # A taken value is a token or an id: no space, quote, brace, backslash, percent, slash or question mark. The marks some
 # form tokens hold (sid:...,..., base64 with + and =) are encoded where the value goes into a path, so it fills one segment.
-TAKEN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~@:,+=!*$-]{0,4095}\Z")
+TAKEN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._~@:;,+=!*$-]{0,4095}\Z")
 REFERENCE = re.compile(r"\{([^{}]*)\}")
 WHOLE = re.compile(r"\{([a-z][a-z0-9_]{0,31})\}\Z")  # a value that is one {name} and nothing else
 # Where a whole value may be a {name}. In the first two the taken value keeps its type; in the rest it is sent or compared as text.
