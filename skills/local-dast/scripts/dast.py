@@ -190,9 +190,45 @@ def holds(expected, actual):
 MAX_JSON_DEPTH = 512
 
 
+NEAR_KEY = re.compile(r'"([A-Za-z_][A-Za-z0-9_.-]{0,63})"\s*:|\b([A-Za-z_][A-Za-z0-9_:-]{0,63})\s*=\s*["\']')
+
+
+def json_place(actual, shape):
+    """The path of the first JSON string a shape matches, indexes as []; None when no string does."""
+    stack = [("", actual)]
+    while stack:
+        where, item = stack.pop(0)
+        if isinstance(item, str) and shape.search(item):
+            return re.sub(r"\.\d+(?=\.|\Z)", "[]", where)[:120] or "(whole answer)"
+        if isinstance(item, dict):
+            stack.extend((f"{where}.{key}" if where else str(key), value) for key, value in item.items())
+        elif isinstance(item, list):
+            stack.extend((f"{where}.{index}", value) for index, value in enumerate(item[:200]))
+    return None
+
+
+def place(kind, shape, match, text, actual):
+    """Where a pattern hit sits, never its value: the JSON field that holds it, or the key or attribute just before it in a
+    page; for credentials in a URL also the scheme and host the URL points at, for a URL parameter its name."""
+    row = {"kind": kind}
+    field = json_place(actual, shape) if actual is not None else None
+    if field is None:
+        keys = [key for key in NEAR_KEY.finditer(text, max(0, match.start() - 300), match.start())
+                if not re.search(r"[<>{},;]", text[key.end():match.start()])]  # the key of this value, not of one before it
+        field = (keys[-1][1] or keys[-1][2]) if keys else None
+    if field:
+        row["field"] = field
+    if kind == "credentials-in-url":
+        host = re.compile(r"[A-Za-z0-9.-]*(?::\d{1,5})?").match(text, match.end() - 1)[0]
+        row["host"] = match[0].split("://", 1)[0] + "://" + host
+    elif kind == "secret-in-url":
+        row["name"] = match[0][1:].split("=", 1)[0]
+    return row
+
+
 def secret_shaped(text, actual):
-    """[{kind, field?}] for secret-shaped values in one answer, at most 10; never the value itself."""
-    found = [{"kind": kind} for kind, shape in SECRET_SHAPES if shape.search(text)]
+    """[{kind, field?, host?, name?}] for secret-shaped values in one answer, at most 10; never the value itself."""
+    found = [place(kind, shape, match, text, actual) for kind, shape in SECRET_SHAPES for match in [shape.search(text)] if match]
     if actual is None:  # not JSON: a page, whose embedded JSON is read by its field names
         # ponytail: only double-quoted JSON in the text; JSON inside an HTML attribute (&quot;) is not read. Add it when a page is seen to carry it.
         found += [{"kind": "secret-named-field", "field": m[1][:120]} for m in EMBEDDED_FIELD.finditer(text[:2_000_000])
@@ -214,6 +250,21 @@ def secret_shaped(text, actual):
         if row not in unique:
             unique.append(row)
     return unique[:10]
+
+
+def secret_groups(rows):
+    """One candidate per secret-shaped hit, however many answers carried it: kind, place, who saw it, in how many cases.
+    A hit every page and every identity shows is still one value someone may not be meant to see; one an anonymous visitor
+    saw comes first."""
+    groups = {}
+    for row in rows:
+        for item in row.get("secret_shaped", []):
+            name = "secret:" + item["kind"] + ":" + item.get("field", "-") + "".join(f"@{item[key]}" for key in ("host", "name") if key in item)
+            group = groups.setdefault(name, {"id": name, **item, "seen_by": [], "cases": 0, "first": row["id"]})
+            group["cases"] += 1
+            if row.get("session", "anonymous") not in group["seen_by"]:
+                group["seen_by"].append(row.get("session", "anonymous"))
+    return sorted(groups.values(), key=lambda group: ("anonymous" not in group["seen_by"], -group["cases"], group["id"]))
 
 
 def answer_json(headers, body):
@@ -803,6 +854,7 @@ def capture(plan, writes=False, remote=None, policy=None, tag=None):
             exposed = secret_shaped(text, parsed)
             if exposed:  # kinds and field names only; the value stays in the private HAR
                 row["secret_shaped"] = exposed
+                row["session"] = case.get("session", "anonymous")
             if "about" in case:
                 text = "\n".join(about(text, case["about"]))
             for field, check, wanted in (("expect_text", "text", True), ("forbid_text", "absent", False)):
@@ -1065,12 +1117,13 @@ def render(report, directory):
         failed = ", ".join(name + (f" ({', '.join(map(str, row[name + '_failed']))})" if row.get(name + "_failed") else "")
                            for name, ok in row.get("checks", {}).items() if not ok) or "—"
         lines.append(f"| {row['id']} | {row.get('method', 'GET')} | {row['state']} | {row.get('status', '—')} | {failed} | {row.get('gap', row.get('redirect', '—'))} |")
-    shaped = [row for row in report["cases"] if row.get("secret_shaped")]
-    if shaped:
+    if report.get("secrets"):
         lines += ["", "## Secret-shaped values in answers", "",
-                  "Each is a candidate until the answer is read: whose secret it is, and whether this identity may see it.", "",
-                  "| Case | Kind | Field |", "| --- | --- | --- |"]
-        lines += [f"| {row['id']} | {item['kind']} | {item.get('field', '—')} |" for row in shaped for item in row["secret_shaped"]]
+                  "Each row is one candidate, however many answers carried it, until the answer is read: whose secret it is, and "
+                  "whether the identities that saw it may see it. Give each its disposition by its candidate id.", "",
+                  "| Candidate | Kind | Field | Points at | Seen by | Cases | First case |", "| --- | --- | --- | --- | --- | --- | --- |"]
+        lines += [f"| {g['id']} | {g['kind']} | {g.get('field', '—')} | {g.get('host', g.get('name', '—'))} | {', '.join(g['seen_by'])} | {g['cases']} | {g['first']} |"
+                  for g in report["secrets"]]
     lines += ["", "| Candidate | ZAP rule | Severity | Instances | Observed cases |", "| --- | --- | --- | --- | --- |"]
     for finding in report["findings"]:
         cases = ", ".join(finding["observed_cases"]) or "unmapped"
@@ -1134,6 +1187,7 @@ def run(plan, archive=None, java=None, writes=False, remote=None, policy=None, o
     report = {"schema_version": 1, "status": "incomplete" if incomplete else "candidates" if failed else "no-candidates",
               "target": "remote" if remote else "loopback", "run_tag": tag,
               "cases": observations, "findings": findings, "zap": zap, **({"incomplete_because": reasons} if reasons else {}),
+              **({"secrets": secret_groups(observations)} if any(row.get("secret_shaped") for row in observations) else {}),
               "coverage_gaps": ["Only the explicitly listed requests were sent; redirects were not followed.",
                                 "Authentication and access policy are covered only by explicit identity and access assertions.", *scope],
               "evidence": {"har_sha256": digest(private / "traffic.har"), "plan_sha256": digest(private / "plan.json")}}
@@ -1231,7 +1285,7 @@ def main():
     if args.out:
         import coverage as asked
         chains = asked.blocked(args.out, {})[:12]
-    shaped = [row["id"] for row in report["cases"] if row.get("secret_shaped")]
+    shaped = [group["id"] for group in report.get("secrets", [])]
     print(json.dumps({"status": report["status"], "report": str(directory / "report.json"), "review": str(directory / "review.md"), "routes": left,
                       **({"blocked": chains} if chains else {}), **({"secret_shaped": shaped} if shaped else {})}))
     return {"no-candidates": 0, "candidates": 1, "incomplete": 2}[report["status"]]

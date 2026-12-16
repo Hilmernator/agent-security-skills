@@ -158,6 +158,8 @@ def dast_items(doc, assessments, repo=None, report=None):
     items = {f["id"]: {"id": f["id"], "key": ("zap", f"zap:{f['alert_ref']}", "", "")} for f in doc["findings"]}
     items.update({c["id"]: {"id": c["id"], "key": ("case", f"case:{c['id']}", "", "")}
                   for c in doc["cases"] if c["state"] == "assertion-failed"})
+    # A secret-shaped value is a candidate by its kind and place, whichever cases carried it.
+    items.update({g["id"]: {"id": g["id"], "key": ("secret", g["id"], "", "")} for g in doc.get("secrets", [])})
     for item in items.values():
         item.update(line=0, status="unreviewed", basis="", sha="", note="")
     if not isinstance(assessments, list):

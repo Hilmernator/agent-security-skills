@@ -663,10 +663,13 @@ class DastTests(unittest.TestCase):
             directory, report = dast.run(plan)
         self.addCleanup(lambda: shutil.rmtree(directory))
         rows = {row["id"]: row for row in report["cases"]}
-        self.assertEqual(rows["tags"]["secret_shaped"], [{"kind": "password-hash"}, {"kind": "secret-named-field", "field": "result[].created_by.password"}])
+        self.assertEqual(rows["tags"]["secret_shaped"], [{"kind": "password-hash", "field": "result[].created_by.password"},
+                                                         {"kind": "secret-named-field", "field": "result[].created_by.password"}])
         self.assertNotIn("secret_shaped", rows["tag"])  # a masked key and a sign-in token are not stored secrets
         review = (directory / "review.md").read_text()
-        self.assertIn("| tags | password-hash | — |", review)
+        self.assertIn("| secret:password-hash:result[].created_by.password | password-hash | result[].created_by.password | — | anonymous | 1 | tags |", review)
+        self.assertEqual([group["id"] for group in report["secrets"]], ["secret:password-hash:result[].created_by.password",
+                                                                        "secret:secret-named-field:result[].created_by.password"])
         self.assertNotIn("synthetic0salt", review + json.dumps(report))
         self.assertEqual(dast.secret_shaped("$2b$12$" + "a" * 53 + " -----BEGIN RSA PRIVATE KEY----- AKIAABCDEFGHIJKLMNOP", None),
                          [{"kind": "password-hash"}, {"kind": "private-key"}, {"kind": "cloud-access-key"}])
@@ -677,8 +680,13 @@ class DastTests(unittest.TestCase):
                 '<a href="https://repo.example/p.zip?token=synthetic123456">p</a> mysql://app:synthetic@db.internal/x'
                 ' Authorization: Basic c3ludGhldGljOnB3MTIz</html>')
         self.assertEqual(dast.secret_shaped(page, None),
-                         [{"kind": "credentials-in-url"}, {"kind": "secret-in-url"}, {"kind": "basic-credentials"},
-                          {"kind": "secret-named-field", "field": "basicAuthPassword"}])
+                         [{"kind": "credentials-in-url", "host": "mysql://db.internal"}, {"kind": "secret-in-url", "field": "href", "name": "token"},
+                          {"kind": "basic-credentials"}, {"kind": "secret-named-field", "field": "basicAuthPassword"}])
+        # in JSON, the field that holds the URL; no value of the password or token in what is reported
+        boot = {"sources": [{"name": "db", "url": "postgres://app:synthetic-pw@db.internal:5432/app"}]}
+        told = dast.secret_shaped(json.dumps(boot), boot)
+        self.assertEqual(told, [{"kind": "credentials-in-url", "field": "sources[].url", "host": "postgres://db.internal:5432"}])
+        self.assertNotIn("synthetic", json.dumps(told))
         # masked, short or harmless values, and flags about a secret, are not secrets
         self.assertEqual(dast.secret_shaped('postgres://app:***@db ?key=******** ?page=12345678 /reset?token=abc'
                                             ' <p>Basic plan</p>', None), [])

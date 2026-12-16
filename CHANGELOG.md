@@ -4,6 +4,7 @@ What changed in each version, newest first, and what an existing installation mu
 
 ## Unreleased
 
+- local-dast: a secret-shaped value is one candidate (`secret:<kind>:<field>`) however many answers carried it, with the field that holds it, the host a URL with credentials points at, and the identities that saw it, a visitor's first; `ledger.py` takes a disposition for it by that id. Before, a hit on every page read as noise and was never assessed.
 - local-dast: `mutate.py` under `--max` gives each parameter every kind of variant before the next parameter, and names the kinds the cap cut (`left_out_kinds`); before, the cap cut path, markup and command variants of every parameter first.
 - local-dast: `dast.py` says why a plan, archive or runtime was refused (the error's kind and message), and `--http-only` may stand beside `--zap-archive`, which it then overrides.
 - local-dast: `mutate.py` writes a sign-in's variants into the last plans and names the first (`sign_ins_from`); before, failed sign-in variants among the others locked the account and refused the sign-ins of every plan after them.

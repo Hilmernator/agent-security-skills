@@ -204,6 +204,20 @@ class Ledger(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 run("record", self.repo, self.out / "report.json", "--assessments", self.out / "assessments.json")
 
+    def test_a_secret_shown_on_every_page_is_one_candidate_that_wants_a_verdict(self):
+        # A run saw credentials in a URL on every page, for every identity, and filtered them out as noise; the leak was real.
+        secret = "secret:credentials-in-url:settings.sources[].url@postgres://db.internal"
+        report = {"cases": [{"id": f"page-{n}", "state": "pass"} for n in range(3)], "zap": {"status": "complete"}, "findings": [],
+                  "secrets": [{"id": secret, "kind": "credentials-in-url", "seen_by": ["anonymous", "bob"], "cases": 3, "first": "page-0"}]}
+        (self.out / "report.json").write_text(json.dumps(report))
+        (self.out / "assessments.json").write_text(json.dumps([]))
+        out = run("record", self.repo, self.out / "report.json", "--assessments", self.out / "assessments.json")[1]
+        self.assertIn("1 unreviewed, not recorded", out)
+        (self.out / "assessments.json").write_text(json.dumps([{"id": secret, "disposition": "likely", "basis": "assumed",
+                                                                "note": "A visitor's boot data holds the database URL with its password."}]))
+        run("record", self.repo, self.out / "report.json", "--assessments", self.out / "assessments.json")
+        self.assertEqual([(r["rule"], r["status"]) for r in self.rows()], [(secret, "likely")])
+
     def test_the_ledger_is_ignored_by_git_unless_it_is_tracked(self):
         def git(*args):
             return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True)
