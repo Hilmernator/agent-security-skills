@@ -51,7 +51,22 @@ VENDORED = {"vendor", "node_modules", "third_party"}
 # A licence header's URL is not a network call.
 LICENCE_URL = re.compile(r"(apache\.org|opensource\.org|gnu\.org|creativecommons\.org|mozilla\.org/MPL|eclipse\.org/legal)/", re.I)
 CODE = re.compile(r"\.(m|c)?(t|j)sx?$|\.(py|rs|go|java|kt|kts|rb|php|cs|swift|m|mm|c|cc|cpp|h|hpp|html?|vue|svelte|astro"
-                  r"|sh|ps1|ya?ml|toml|tf|xml|plist|entitlements|gradle|conf|conf\.template)$|(^|/)Dockerfile[^/]*$|(^|/)package\.json$")
+                  r"|sh|ps1|ya?ml|toml|tf|tfvars|hcl|bicep|xml|plist|entitlements|gradle|conf|conf\.template)$|(^|/)Dockerfile[^/]*$|(^|/)package\.json$")
+# Files that declare infrastructure. INFRA_DECLARED is read only in these: a bare "*" or `kind: Role` means nothing elsewhere.
+INFRA_FILES = re.compile(r"\.(tf|tfvars|hcl|bicep|ya?ml)$")
+INFRA_DECLARED = re.compile(
+    r"[\"']?(Not)?(Principal|Action|Resource)[\"']?\s*[:=]\s*\[?\s*[\"']\*[\"']"
+    r"|\b(actions|not_actions|resources|identifiers|verbs|apiGroups)\s*[:=]\s*\[\s*[\"']\*[\"']|^\s*-\s*[\"']\*[\"']\s*$"
+    r"|[\"'][a-z0-9-]+:\*[\"']|\ball(Authenticated)?Users\b"
+    r"|^\s*resource\s+\"[a-z0-9_]*(_iam_|role_assignment|role_definition|security_group|security_rule|firewall|bucket_policy"
+    r"|public_access_block|key_policy)[a-z0-9_]*\"|^\s*ingress\s*\{"
+    r"|\bpublicly_accessible\b|PubliclyAccessible|associate_public_ip_address|map_public_ip_on_launch|public_network_access"
+    r"|publicNetworkAccess|block_public_(acls|policy)|(ignore|restrict)_public_(acls|buckets)|\bacl\s*=\s*\"public"
+    r"|allow_(nested_items_to_be|blob)_public|public_access_prevention"
+    r"|source_address_prefix(es)?\s*=\s*\[?\s*\"(\*|Internet|0\.0\.0\.0/0)|http_tokens|HttpTokens|http_put_response_hop_limit"
+    r"|privileged:\s*true|host(Network|PID|IPC):\s*true|^\s*hostPath:|(docker|containerd|crio)\.sock|allowPrivilegeEscalation:\s*true"
+    r"|^\s*kind:\s*(Cluster)?Role(Binding)?\s*$|^\s*kind:\s*(Validating|Mutating)WebhookConfiguration\s*$|failurePolicy:\s*Ignore"
+    r"|\bcluster-admin\b|^\s*type:\s*(LoadBalancer|NodePort)\s*$|^\s*kind:\s*(Ingress|Gateway|HTTPRoute)\s*$")
 # Where input from outside can enter, or where code acts on something outside. Recall matters more than
 # precision: every hit is either named in the profile or marked internal or test with a reason.
 SIGNALS = [
@@ -105,6 +120,14 @@ SIGNALS = [
                  r"|\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(ba|z)?sh\b|\b(npm|cargo|twine|gem)\s+(publish|upload|push)\b"
                  r"|docker\s+push|\"(pre|post)?install\"\s*:|uses:\s*[\w./-]+@(?![0-9a-f]{40}\b)"),
     ("ffi", r"\bunsafe\s*(\{|fn\b|impl\b|extern\b)|extern\s+\"C\"|#\[no_mangle\]|\bctypes\.|\bdlopen\(|System\.loadLibrary"),
+    # Infrastructure that opens a way in or grants permission, in any language it is written in (templates, CDK, SDK calls).
+    # What only a declaring file can mean is in INFRA_DECLARED.
+    ("infra", r"0\.0\.0\.0/0|(?<![\w:])::/0\b|[\"']all(Authenticated)?Users[\"']|169\.254\.169\.254"
+              r"|sts:AssumeRole|assume_role_policy|AssumeRolePolicyDocument|iam:PassRole|AdministratorAccess|\broles/(owner|editor)\b"
+              r"|\bsystem:(masters|authenticated|unauthenticated|anonymous)\b|AWS::IAM::(Role|Policy|ManagedPolicy|User|AccessKey)\b"
+              r"|\bPolicyStatement\(|\bPeer\.any_?[Ii]pv[46]\b|\ballow(From|To)AnyIpv4\b|\badd_?[Ii]ngress_?[Rr]ule\("
+              r"|\bpublic_?[Rr]ead_?[Aa]ccess\b|\.grant(_[a-z_]+|[A-Z]\w*)\("
+              r"|\badd_?[Tt]o_?([Rr]ole_?|[Rr]esource_?|[Pp]rincipal_?)?[Pp]olicy\("),
 ]
 SIGNAL_RES = [(kind, re.compile(p, re.I if kind in {"sql", "auth"} else 0)) for kind, p in SIGNALS]
 
@@ -658,9 +681,11 @@ def scan(repo):
         data, text = content(repo, p)
         if not text or len(data) > 2 << 20:
             continue
+        declares = bool(INFRA_FILES.search(p)) and not p.startswith(".github/")  # a workflow's `- "*"` is a branch filter
         for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
             for kind, rx in SIGNAL_RES:
-                if rx.search(line) and not (kind == "network-out" and LICENCE_URL.search(line)):
+                found = rx.search(line) or (kind == "infra" and declares and INFRA_DECLARED.search(line))
+                if found and not (kind == "network-out" and LICENCE_URL.search(line)):
                     t = line.strip()[:160]
                     k = (kind, p, t)
                     seen[k] = seen.get(k, 0) + 1

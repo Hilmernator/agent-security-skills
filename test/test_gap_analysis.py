@@ -25,9 +25,9 @@ def run(*argv):
 class Catalogs(unittest.TestCase):
     def test_counts_and_levels(self):
         cats = {p.stem: json.loads(p.read_text()) for p in (SKILL / "catalogs").glob("*.json")}
-        self.assertEqual({k: len(v["requirements"]) for k, v in cats.items()}, {"asvs": 345, "aisvs": 191, "aisvs-ac": 68, "masvs": 24, "cicd": 18, "design": 34})
+        self.assertEqual({k: len(v["requirements"]) for k, v in cats.items()}, {"asvs": 345, "aisvs": 191, "aisvs-ac": 68, "masvs": 24, "cicd": 18, "design": 34, "cloud": 59})
         for key, doc in cats.items():
-            if key not in ("cicd", "design"):  # written for this skill; the others are pinned upstream text
+            if key not in ("cicd", "design", "cloud"):  # written for this skill; the others are pinned upstream text
                 self.assertRegex(doc["revision"], r"^[0-9a-f]{40}$")
             for r in doc["requirements"]:
                 self.assertIn(r["level"], (1, 2, 3))
@@ -59,6 +59,32 @@ class Catalogs(unittest.TestCase):
             self.assertTrue(r["text"].startswith("Verify that "), r["id"])
         ids = [r["id"] for r in doc["requirements"]]
         self.assertEqual(len(ids), len(set(ids)))
+
+    def test_cloud_rows_have_one_chapter_per_control_area_and_name_their_control(self):
+        doc = json.loads((SKILL / "catalogs/cloud.json").read_text())
+        areas = ["N1 Boundaries and guardrails", "N2 Identities and credentials", "N3 Permissions", "N4 Network exposure",
+                 "N5 Data stores and keys", "N6 Secrets", "N7 Logging and detection", "N8 Backup and recovery",
+                 "N9 Machines and containers", "N10 Clusters", "N11 Infrastructure code and its changes"]
+        self.assertEqual(sorted({r["chapter"] for r in doc["requirements"]}), sorted(areas))
+        for r in doc["requirements"]:
+            self.assertRegex(r["id"], r"^N\d+\.\d+$")
+            self.assertTrue(r["chapter"].startswith(r["id"].split(".")[0] + " "), r["id"])
+            self.assertRegex(r["section"], r"^[A-Z]{2}-\d+(\(\d+\))? [A-Z]")  # the NIST SP 800-53 control it applies
+            self.assertTrue(r["text"].startswith("Verify that "), r["id"])
+        ids = [r["id"] for r in doc["requirements"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        repo = Path(tempfile.mkdtemp())
+        run("init", str(repo), "--select", "cloud:1")
+        with (repo / "security/requirements.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual({r["level"] for r in rows}, {"1"})
+        self.assertEqual(len(rows), sum(r["level"] == 1 for r in doc["requirements"]))
+        # a chapter is named by whole segments: N1 is not N10 or N11
+        run("init", str(repo), "--select", "cloud:3")
+        self.assertEqual(run("set", str(repo), "cloud:N1", "--status", "unverifiable", "--notes", "The organisation is set up outside this repository.")[0], 0)
+        with (repo / "security/requirements.csv").open() as f:
+            touched = {r["id"] for r in csv.DictReader(f) if r["status"] == "unverifiable"}
+        self.assertEqual(touched, {i for i in ids if i.startswith("N1.")})
 
 
 class Rows(unittest.TestCase):
@@ -409,6 +435,60 @@ class Signals(unittest.TestCase):
             ("app/cli.py", "@app.cli.command(\"seed-demo\")", "cli"),
         ]:
             self.assertIn(kind, self.kinds(name, line + "\n"), line)
+
+    def test_infrastructure_that_opens_a_way_in_or_grants_permission_is_found(self):
+        for name, line in [
+            ("deploy/network.tf", '    cidr_blocks = ["0.0.0.0/0"]'),
+            ("deploy/network.tf", "  ingress {"),
+            ("deploy/iam.tf", 'resource "aws_iam_role_policy" "app" {'),
+            ("deploy/iam.tf", '      "Action": "*",'),
+            ("deploy/iam.tf", '    actions   = ["s3:*"]'),
+            ("deploy/iam.tf", '      identifiers = ["*"]'),
+            ("deploy/iam.tf", "  assume_role_policy = data.aws_iam_policy_document.trust.json"),
+            ("deploy/compute.tf", '    http_tokens = "optional"'),
+            ("deploy/data.tf", "  publicly_accessible = true"),
+            ("deploy/data.tf", "  block_public_acls = false"),
+            ("deploy/live.tfvars", 'allowed_cidr = "::/0"'),
+            ("deploy/gcp.tf", '  members = ["allUsers"]'),
+            ("deploy/gcp.tf", '  role = "roles/editor"'),
+            ("deploy/policy.yaml", "      - allAuthenticatedUsers"),
+            ("deploy/azure.tf", '  source_address_prefix = "Internet"'),
+            ("deploy/main.bicep", "    publicNetworkAccess: 'Enabled'"),
+            ("template.yaml", "            Resource: '*'"),
+            ("template.yaml", "    Type: AWS::IAM::Role"),
+            ("lib/stack.ts", "    sg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(22));"),
+            ("lib/stack.ts", "    bucket.grantReadWrite(role);"),
+            ("stack/app.py", "        role.add_to_policy(iam.PolicyStatement(actions=actions, resources=resources))"),
+            ("k8s/rbac.yaml", "kind: ClusterRoleBinding"),
+            ("k8s/rbac.yaml", "  name: cluster-admin"),
+            ("k8s/rbac.yaml", '    verbs: ["*"]'),
+            ("k8s/rbac.yaml", '      - "*"'),
+            ("k8s/rbac.yaml", "    name: system:authenticated"),
+            ("k8s/app.yaml", "          privileged: true"),
+            ("k8s/app.yaml", "      hostNetwork: true"),
+            ("k8s/app.yaml", "        hostPath:"),
+            ("k8s/app.yaml", "            path: /var/run/docker.sock"),
+            ("k8s/hook.yaml", "    failurePolicy: Ignore"),
+            ("k8s/svc.yaml", "  type: LoadBalancer"),
+            ("k8s/np.yaml", "            cidr: 169.254.169.254/32"),
+        ]:
+            self.assertIn("infra", self.kinds(name, line + "\n"), line)
+
+    def test_infrastructure_lookalikes_are_left_out(self):
+        for name, line in [
+            ("deploy/network.tf", '    cidr_blocks = ["10.0.0.0/16"]'),
+            ("deploy/iam.tf", '    actions   = ["s3:GetObject"]'),
+            ("deploy/data.tf", '  bucket = "reports"'),
+            ("k8s/app.yaml", "          privileged: false"),
+            ("k8s/app.yaml", "kind: Deployment"),
+            ("k8s/svc.yaml", "  type: ClusterIP"),
+            ("src/app.py", "result = a * b"),
+            ("src/app.ts", 'const pattern = "*";'),
+            ("web/owners.vue", "const { store: allUsers } = useUserStore();"),
+            (".github/workflows/ci.yml", '      - "*"'),
+            ("docs/notes.md", "Open 0.0.0.0/0 only for the load balancer."),
+        ]:
+            self.assertNotIn("infra", self.kinds(name, line + "\n"), line)
 
     def test_vendored_code_and_licence_headers_raise_no_lines(self):
         repo = Path(tempfile.mkdtemp())

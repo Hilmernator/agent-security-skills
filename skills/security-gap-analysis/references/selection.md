@@ -13,15 +13,38 @@ Choose from the profile, not from the repository's language or framework.
 | Is a native or cross-platform mobile app | `masvs` for the app; `asvs` as well when its backend is in the repository |
 | Anything with more than one kind of caller, more than one tenant, or a component it does not control | `design` at the same level as `asvs`: 34 security design requirements written for this skill, one chapter per architectural tactic of CWE-1008, each applying a design principle of NIST SP 800-53 SA-8. It asks how controls compose (tenant isolation of every store and key, identity binding of every credential, the authority of model output) and whether each control has a test. |
 | Has a workflow, a release script, a Dockerfile or an install script | `cicd` at the same level as `asvs`; see Build and release below |
+| Declares infrastructure: Terraform or OpenTofu, CloudFormation, SAM or CDK, Bicep or ARM templates, Pulumi, Kubernetes manifests, Helm charts or Kustomize | `cloud` at the same level as `asvs`; see Infrastructure below |
 | Is built with AI coding agents in CI, or ships an AI review bot | `aisvs-ac` (AISVS Appendix C), only when the user asks. It is mostly process, so many rows become `unverifiable`. |
 
-The bundled catalogs are the full text of ASVS 5.0.0, AISVS 1.01 (with Appendix C as `aisvs-ac`) and MASVS 2.1.0, and `cicd` and `design`, written for this skill. MASVS 2 assigns no levels, so every MASVS control is selected at any level. The pinned revisions are in each catalog file.
+The bundled catalogs are the full text of ASVS 5.0.0, AISVS 1.01 (with Appendix C as `aisvs-ac`) and MASVS 2.1.0, and `cicd`, `cloud` and `design`, written for this skill. MASVS 2 assigns no levels, so every MASVS control is selected at any level. The pinned revisions are in each catalog file.
 
-Not bundled, so name them in the profile under obligations when they apply and do not assess them from memory: CIS and cloud provider benchmarks, PCI DSS, ISO 27001, SOC 2, GDPR and other law, and any customer contract.
+Not bundled, so name them in the profile under obligations when they apply and do not assess them from memory: CIS and cloud provider benchmarks (`cloud` is none of them, so never report its result as compliance with one), PCI DSS, ISO 27001, SOC 2, GDPR and other law, and any customer contract.
 
 ## Build and release
 
 Every product with a workflow, a release script, a Dockerfile or an install script has a pipeline. Select `cicd` for it, at the same level as `asvs`: 18 controls written for this skill, one chapter per OWASP Top 10 CI/CD Security Risk, so each gap carries its `CICD-SEC` tag. Most rows can be read from the repository (workflow files, lockfiles, Dockerfiles, release scripts); what lives only in the hosting settings (branch protection, environments, installed apps) is `unverifiable` and goes under Check outside the code. ASVS still governs V13 for configuration and secrets and V15.1 and V15.2 for dependencies. Read the `pipeline` lines of the inventory and the profile's Build and release section for: a workflow that runs code from a pull request with secrets in reach, write permissions wider than the job needs, an action or a base image not pinned to a digest, an installer piped from the network into a shell, a published artefact nobody can verify, and secrets that live longer or reach further than their use.
+
+## Infrastructure
+
+A repository that declares infrastructure decides who can reach what before any application code runs. Select `cloud` for it, at the same level as `asvs`: 59 requirements written for this skill in eleven chapters, each naming the NIST SP 800-53 control it applies. It is written for the code, whatever the provider: the examples in a requirement name the forms a control takes on the large clouds and in Kubernetes.
+
+Two things decide most rows. First, what the repository defines and what it relies on: an audit trail that is absent from a repository which sets up its own account is `missing`; absent from one that deploys into an account somebody else set up, it is `unverifiable` and goes under Check outside the code. Write the profile's Infrastructure section, with its Relies on list, before assessing. Second, requirements for something that must exist are not found by reading the resources that are there: for each, search for the resource that would provide it.
+
+Read every `infra` line of the inventory. `cloud` meets `cicd` at the pipeline's cloud credentials (C6.2, N2.4, N11.2) and ASVS at secrets and configuration (V13): assess each row where it stands and cite the other's ID in the notes.
+
+| Chapter | Applies when |
+| --- | --- |
+| N1 Boundaries and guardrails | Always. What an organisation sets above the repository's own accounts is `unverifiable` unless the repository defines it |
+| N2 Identities and credentials | Always |
+| N3 Permissions | Always |
+| N4 Network exposure | It declares networks, firewall rules, load balancers, gateways or anything with an address |
+| N5 Data stores and keys | It declares storage, databases, queues, registries, snapshots or keys |
+| N6 Secrets | Always |
+| N7 Logging and detection | Always: no logging in the code is a gap or `unverifiable`, never a reason to rule the chapter out |
+| N8 Backup and recovery | It declares anything that holds state |
+| N9 Machines and containers | It declares virtual machines, container tasks, pods, functions or node groups |
+| N10 Clusters | It declares a Kubernetes cluster or objects that run in one |
+| N11 Infrastructure code and its changes | Always |
 
 ## Level
 
