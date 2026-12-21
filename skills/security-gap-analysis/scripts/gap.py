@@ -10,6 +10,11 @@
   gap.py controls  REPO
   gap.py probe     REPO INVARIANT --copy DIR --file PATH --old TEXT --new TEXT -- COMMAND ...
   gap.py probe     REPO --batch probes.csv --copy DIR -- COMMAND ...   (header id,file,old,new; one baseline)
+  gap.py report    REPO [--out FILE]   (one HTML page of the whole analysis, written outside security/)
+  gap.py ask       REPO REQ [REQ ...] --question TEXT --owner WHO [--environment ENV]
+  gap.py answer    REPO QID --answer yes|no|unknown --by WHO --basis owner|source|verified [--note TEXT]
+  gap.py answer    REPO --from answers.json   (exported from the report page; all lines checked before any is written)
+  gap.py questions REPO [--open]
 
 A PREFIX is standard:id-prefix, for example asvs:V6, asvs:V6.2.1, aisvs:9, aisvs-ac:AC.4, masvs:MASVS-STORAGE.
 A PATH is a file or a directory; "." is the whole repository.
@@ -42,7 +47,17 @@ FILE_STATUSES = ["unread", "read", "skimmed", "skipped"]
 INV_FIELDS = ["kind", "path", "line", "text", "status", "notes"]
 INV_STATUSES = ["unreviewed", "boundary", "internal", "test"]
 # The whole folder. A file outside this list is a problem: state lives in these, not in one more file per run.
-SECURITY_FILES = ["profile.md", "files.csv", "inventory.csv", "requirements.csv", "gaps.md", "accepted-risks.md", "findings.csv"]
+SECURITY_FILES = ["profile.md", "files.csv", "inventory.csv", "requirements.csv", "questions.csv", "gaps.md", "accepted-risks.md",
+                  "findings.csv"]
+# Questions only someone outside the code can answer (an identity provider's policy, a gateway rule, a deployed setting),
+# with their answers and where each answer came from. Implementation status stays in requirements.csv; this is the verification work.
+QUESTION_FIELDS = ["id", "question", "requirements", "environment", "owner", "answer", "basis", "note", "answered_by", "answered_at",
+                   "answered_for"]
+ANSWERS = ["yes", "no", "unknown"]
+# What an answer rests on, weakest first. The owner's word is recorded as such, never as evidence from the code.
+BASES = {"owner": "owner statement", "source": "source or IaC evidence", "verified": "independently verified configuration"}
+EXPORT_FORMAT = "security-gap-analysis answers 1"
+MAX_TEXT = 500
 # findings.csv is written by ledger.py of local-security-review and local-dast; this is its header.
 FINDING_FIELDS = ["fingerprint", "skill", "rule", "path", "status", "basis", "sha", "first_seen", "last_seen", "note"]
 SKIP_DIRS = {".git", "node_modules", "target", "dist", "build", ".venv", "venv", "__pycache__", "vendor", ".next"}
@@ -51,7 +66,36 @@ VENDORED = {"vendor", "node_modules", "third_party"}
 # A licence header's URL is not a network call.
 LICENCE_URL = re.compile(r"(apache\.org|opensource\.org|gnu\.org|creativecommons\.org|mozilla\.org/MPL|eclipse\.org/legal)/", re.I)
 CODE = re.compile(r"\.(m|c)?(t|j)sx?$|\.(py|rs|go|java|kt|kts|rb|php|cs|swift|m|mm|c|cc|cpp|h|hpp|html?|vue|svelte|astro"
-                  r"|sh|ps1|ya?ml|toml|tf|xml|plist|entitlements|gradle|conf|conf\.template)$|(^|/)Dockerfile[^/]*$|(^|/)package\.json$")
+                  r"|sh|ps1|ya?ml|toml|tf|tfvars|hcl|bicep|tftpl|tpl|xml|plist|entitlements|gradle|conf|conf\.template)$|(^|/)Dockerfile[^/]*$|(^|/)package\.json$")
+# Files that declare infrastructure, and the templates they fill in (a boot script, a policy document).
+# INFRA_DECLARED is read only in these: a bare "*" or `kind: Role` means nothing elsewhere.
+INFRA_FILES = re.compile(r"\.(tf|tfvars|hcl|bicep|tftpl|tpl|ya?ml)$")
+INFRA_DECLARED = re.compile(
+    r"[\"']?(Not)?(Principal|Action|Resource)[\"']?\s*[:=]\s*\[?\s*[\"']\*[\"']"
+    r"|\b(actions|not_actions|resources|identifiers|verbs|apiGroups)\s*[:=]\s*\[\s*[\"']\*[\"']|^\s*-\s*[\"']\*[\"']\s*$"
+    r"|[\"'][a-z0-9-]+:\*[\"']|\ball(Authenticated)?Users\b"
+    r"|^\s*resource\s+\"[a-z0-9_]*(_iam_|role_assignment|role_definition|security_group|security_rule|firewall|bucket_policy"
+    r"|public_access_block|key_policy)[a-z0-9_]*\"|^\s*ingress\s*\{"
+    r"|\bpublicly_accessible\b|PubliclyAccessible|associate_public_ip_address|map_public_ip_on_launch|public_network_access"
+    r"|publicNetworkAccess|block_public_(acls|policy)|(ignore|restrict)_public_(acls|buckets)|\bacl\s*=\s*\"public"
+    r"|allow_(nested_items_to_be|blob)_public|public_access_prevention"
+    r"|source_address_prefix(es)?\s*=\s*\[?\s*\"(\*|Internet|0\.0\.0\.0/0)|http_tokens|HttpTokens|http_put_response_hop_limit"
+    r"|privileged:\s*true|host(Network|PID|IPC):\s*true|^\s*hostPath:|(docker|containerd|crio)\.sock|allowPrivilegeEscalation:\s*true"
+    r"|^\s*kind:\s*(Cluster)?Role(Binding)?\s*$|^\s*kind:\s*(Validating|Mutating)WebhookConfiguration\s*$|failurePolicy:\s*Ignore"
+    r"|\bcluster-admin\b|^\s*type:\s*(LoadBalancer|NodePort)\s*$|^\s*kind:\s*(Ingress|Gateway|HTTPRoute)\s*$"
+    r"|^\s*(network_mode|pid|ipc|userns_mode):\s*[\"']?host\b|^\s*cap_add:|\b(seccomp|apparmor)[:=]unconfined"
+    # A script handed to a machine to run at boot, or run on one by the tool that creates it.
+    r"|^\s*(user_data(_base64)?|custom_data|customData|metadata_startup_script|startup-script(-url)?|UserData)\s*[:=]"
+    r"|^\s*provisioner\s+\"(local|remote)-exec\""
+    r"|^\s*ports:\s*\[\s*[\"']?[^\]#]*\d:\d|^\s*(-\s+)?published:\s*[\"']?(\d|\$\{)")
+# What a list item means depends on the key it stands under: `- "8080:80"` under `ports` publishes a port on the host
+# (Compose, and the tools that copy its form), with or without an address, a range or a variable; under `entrypoint`
+# it is an argument. `- /:/host` under `volumes` mounts the host's root.
+YAML_KEY = re.compile(r"^\s*(-\s+)?([\w.-]+):\s*([&!]\S+\s*)?(#.*)?$")
+PUBLISHED = re.compile(r"^\s*-\s*[\"']?(([\[\]\da-fA-F.:]+|\$\{[^}]+\}):)?(\d+(-\d+)?|\$\{[^}]+\}):(\d+(-\d+)?|\$\{[^}]+\})(/(tcp|udp))?[\"']?\s*(#.*)?$")
+INFRA_LISTED = {"ports": PUBLISHED, "published_ports": PUBLISHED, "volumes": re.compile(r"^\s*-\s*[\"']?/:/")}
+# Markup declares no infrastructure: `:items="allUsers"` binds a variable of that name.
+MARKUP = re.compile(r"\.(html?|vue|svelte)$")
 # Where input from outside can enter, or where code acts on something outside. Recall matters more than
 # precision: every hit is either named in the profile or marked internal or test with a reason.
 SIGNALS = [
@@ -105,6 +149,15 @@ SIGNALS = [
                  r"|\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(ba|z)?sh\b|\b(npm|cargo|twine|gem)\s+(publish|upload|push)\b"
                  r"|docker\s+push|\"(pre|post)?install\"\s*:|uses:\s*[\w./-]+@(?![0-9a-f]{40}\b)"),
     ("ffi", r"\bunsafe\s*(\{|fn\b|impl\b|extern\b)|extern\s+\"C\"|#\[no_mangle\]|\bctypes\.|\bdlopen\(|System\.loadLibrary"),
+    # Infrastructure that opens a way in or grants permission, in any language it is written in (templates, CDK, SDK calls).
+    # What only a declaring file can mean is in INFRA_DECLARED.
+    ("infra", r"0\.0\.0\.0/0|(?<![\w:])::/0\b|[\"']all(Authenticated)?Users[\"']|169\.254\.169\.254"
+              r"|sts:AssumeRole|assume_role_policy|AssumeRolePolicyDocument|iam:PassRole|AdministratorAccess|\broles/(owner|editor)\b"
+              r"|\bsystem:(masters|authenticated|unauthenticated|anonymous)\b|AWS::IAM::(Role|Policy|ManagedPolicy|User|AccessKey)\b"
+              r"|\bPolicyStatement\(|\bPeer\.any_?[Ii]pv[46]\b|\ballow(From|To)AnyIpv4\b|\badd_?[Ii]ngress_?[Rr]ule\("
+              r"|\bpublic_?[Rr]ead_?[Aa]ccess\b|\.grant(_[a-z_]+|[A-Z]\w*)\("
+              r"|\badd_?[Tt]o_?([Rr]ole_?|[Rr]esource_?|[Pp]rincipal_?)?[Pp]olicy\("
+              r"|\bUserData\.(for_?[Ll]inux|for_?[Ww]indows|custom)\("),
 ]
 SIGNAL_RES = [(kind, re.compile(p, re.I if kind in {"sql", "auth"} else 0)) for kind, p in SIGNALS]
 
@@ -658,9 +711,19 @@ def scan(repo):
         data, text = content(repo, p)
         if not text or len(data) > 2 << 20:
             continue
+        declares = bool(INFRA_FILES.search(p)) and not p.startswith(".github/")  # a workflow's `- "*"` is a branch filter
+        markup = bool(MARKUP.search(p))
+        listed = None  # what a list item means under the last key that opened a list
         for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+            key = YAML_KEY.match(line) if declares else None
+            listed = INFRA_LISTED.get(key[2]) if key else listed
             for kind, rx in SIGNAL_RES:
-                if rx.search(line) and not (kind == "network-out" and LICENCE_URL.search(line)):
+                if kind != "infra":
+                    found = rx.search(line)
+                else:
+                    found = not markup and (rx.search(line) or declares and INFRA_DECLARED.search(line)
+                                            or listed and listed.search(line))
+                if found and not (kind == "network-out" and LICENCE_URL.search(line)):
                     t = line.strip()[:160]
                     k = (kind, p, t)
                     seen[k] = seen.get(k, 0) + 1
@@ -730,6 +793,18 @@ def inventory(args):
     for kind, counts in sorted(tally.items()):
         print(f"{kind:12} " + "  ".join(f"{s} {counts[s]}" for s in INV_STATUSES if s in counts))
     chosen = [r for r in rows if r["status"] == want]
+    # Only the first lines are printed, so say where all of them are: a folder nobody was shown is a folder nobody reads.
+    where = {}
+    for r in chosen:
+        folder = "/".join(r["path"].split("/")[:-1][:2]) + "/" if "/" in r["path"] else "./"
+        where.setdefault(folder, {}).setdefault(r["kind"], 0)
+        where[folder][r["kind"]] += 1
+    if chosen:
+        print(f"{want} lines by folder, two levels deep:")
+    for folder, kinds in sorted(where.items()):
+        top = sorted(kinds.items(), key=lambda item: -item[1])
+        print(f"  {folder:40} {sum(kinds.values()):5}  " + ", ".join(f"{k} {n}" for k, n in top[:4])
+              + (f", +{len(top) - 4} kinds" if len(top) > 4 else ""))
     for r in chosen[:300]:
         print(f'  {r["kind"]:12} {r["path"]}:{r["line"]}  {r["text"]}' + (f'  [{r["notes"]}]' if r["notes"] else ""))
     if len(chosen) > 300:
@@ -880,6 +955,7 @@ def check(args):
         errors.append(f'{total["unassessed"]} requirements are unassessed')
     if args.complete:
         errors += gaps_problems(repo, rows)
+    errors += question_problems(repo, rows, args.complete)
     if ledgers:
         frows, irows = ledgers
         print(coverage_line(frows))
@@ -887,6 +963,175 @@ def check(args):
     for e in errors:
         print("problem: " + e)
     return 1 if errors else 0
+
+
+def report(args):
+    """The security folder as one HTML page, for people. A view, not state: it goes outside security/ and can be made again."""
+    import tempfile
+
+    import report as page
+    repo = Path(args.repo)
+    out = Path(args.out) if args.out else Path(tempfile.gettempdir()) / f"security-gap-analysis-{repo.resolve().name}.html"
+    if out.resolve().is_relative_to((repo / "security").resolve()):
+        sys.exit("The report is a view of security/, not one of its files: write it elsewhere")
+    page.write(repo, out)
+    print(f"wrote {out.resolve()}")
+    return 0
+
+
+def questions_path(repo):
+    return Path(repo) / "security" / "questions.csv"
+
+
+def load_questions(repo):
+    return read_csv(questions_path(repo), QUESTION_FIELDS) or []
+
+
+def clean(text, name):
+    """One line of plain text from a person or an exported page: no control characters, a bounded length."""
+    text = re.sub(r"\s+", " ", re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", str(text or ""))).strip()
+    if len(text) > MAX_TEXT:
+        sys.exit(f"{name} is longer than {MAX_TEXT} characters")
+    return text
+
+
+def question_digest(repo, q, rows):
+    """What an answer was given for: the question, the rows it serves, their evidence and the bytes of the files that evidence cites.
+    When any of these changes, the answer is shown for review again."""
+    by_key = {f'{r["standard"]}:{r["id"]}': r for r in rows}
+    h = hashlib.sha1(q["question"].encode())
+    for key in sorted(q["requirements"].split()):
+        r = by_key.get(key, {})
+        h.update(f'\0{key}\0{r.get("evidence", "")}'.encode())
+        for item in evidence_items(r) if r else []:
+            m = EVIDENCE.match(item)
+            path = (Path(repo) / m["path"]) if m else None
+            if path and path.is_file():
+                h.update(path.read_bytes())
+    return h.hexdigest()[:12]
+
+
+def question_state(repo, q, rows):
+    """open (no answer, or unknown), yes or no, or review: answered, but what it was answered for has changed."""
+    if q["answer"] in ("", "unknown"):
+        return "open"
+    return q["answer"] if q["answered_for"] == question_digest(repo, q, rows) else "review"
+
+
+def ask(args):
+    repo, rows = Path(args.repo), load(args.repo)
+    keys = {f'{r["standard"]}:{r["id"]}' for r in rows}
+    unknown = [k for k in args.requirements if k not in keys]
+    if unknown:
+        print(f"problem: {', '.join(unknown)}: matches no row of requirements.csv; give standard:id, such as asvs:V6.3.1")
+        return 1
+    question, owner = clean(args.question, "--question"), clean(args.owner, "--owner")
+    environment = clean(args.environment, "--environment")
+    if not question or not owner:
+        sys.exit("a question and who can answer it are both needed")
+    qs = load_questions(repo)
+    same = [q for q in qs if q["question"].casefold() == question.casefold() and q["environment"] == environment]
+    if same:  # one answer serves every row that shares it, so the owner is asked once
+        q = same[0]
+        q["requirements"] = " ".join(sorted(set(q["requirements"].split()) | set(args.requirements), key=natural))
+        q["owner"] = owner
+    else:
+        number = max([int(q["id"][1:]) for q in qs if q["id"][1:].isdigit()] + [0]) + 1
+        q = dict.fromkeys(QUESTION_FIELDS, "") | {"id": f"Q{number}", "question": question, "environment": environment, "owner": owner,
+                                                  "requirements": " ".join(sorted(set(args.requirements), key=natural))}
+        qs.append(q)
+    write_csv(questions_path(repo), QUESTION_FIELDS, qs)
+    print(f'{q["id"]}: {q["question"]} ({q["requirements"]})')
+    return 0
+
+
+def answer(args):
+    repo, rows = Path(args.repo), load(args.repo)
+    qs = load_questions(repo)
+    by_id = {q["id"]: q for q in qs}
+    if args.from_file:
+        if args.id or args.answer:
+            sys.exit("--from takes the answers from the file; give no question id or --answer")
+        try:
+            doc = json.loads(Path(args.from_file).read_text())
+        except (OSError, ValueError) as error:
+            sys.exit(f"{args.from_file}: not an answers file ({error})")
+        if not isinstance(doc, dict) or doc.get("format") != EXPORT_FORMAT or not isinstance(doc.get("answers"), list):
+            sys.exit(f'{args.from_file}: not an answers file exported from the report page (format "{EXPORT_FORMAT}")')
+        lines, errors = [], []
+        for n, line in enumerate(doc["answers"], 1):
+            line = line if isinstance(line, dict) else {}
+            q = by_id.get(str(line.get("id", "")))
+            when = str(line.get("at", ""))
+            if q is None:
+                errors.append(f"answer {n}: {line.get('id')!r} is not a question in security/questions.csv")
+            elif line.get("digest") != question_digest(repo, q, rows):
+                errors.append(f"{q['id']}: the question or the code it rests on changed since the page was made; make the page again and answer there")
+            elif line.get("answer") not in ANSWERS:
+                errors.append(f"{q['id']}: answer {line.get('answer')!r} is not {', '.join(ANSWERS)}")
+            elif not clean(line.get("by"), "by"):
+                errors.append(f"{q['id']}: no name for who answered")
+            elif not re.fullmatch(r"\d{4}-\d{2}-\d{2}", when):
+                errors.append(f"{q['id']}: the date {when!r} is not YYYY-MM-DD")
+            else:
+                lines.append((q, line["answer"], clean(line.get("by"), "by"), "owner", clean(line.get("note"), "note"), when))
+        for e in errors:
+            print("problem: " + e)
+        if errors:
+            print("nothing was written")
+            return 1
+    else:
+        if not args.id or not args.answer or not args.by or not args.basis:
+            sys.exit("answer needs a question id, --answer, --by and --basis, or --from FILE")
+        if args.id not in by_id:
+            sys.exit(f"{args.id} is not a question in security/questions.csv")
+        lines = [(by_id[args.id], args.answer, clean(args.by, "--by"), args.basis, clean(args.note, "--note"),
+                  datetime.date.today().isoformat())]
+    for q, value, who, basis, note, when in lines:
+        q.update(answer=value, answered_by=who, basis=basis, note=note, answered_at=when, answered_for=question_digest(repo, q, rows))
+        print(f'{q["id"]}: {value} ({BASES[basis]}, {who}, {when}); review {q["requirements"]}')
+    write_csv(questions_path(repo), QUESTION_FIELDS, qs)
+    return 0
+
+
+def list_questions(args):
+    repo, rows = Path(args.repo), load(args.repo)
+    by_key = {f'{r["standard"]}:{r["id"]}': r for r in rows}
+    for q in load_questions(repo):
+        state = question_state(repo, q, rows)
+        if args.open and state not in ("open", "review"):
+            continue
+        said = {"open": "open" if not q["answer"] else "open (answered unknown)", "review": f'answered {q["answer"]}, review: '
+                "the question or the code it rests on changed since"}.get(state, f"answered {state}")
+        print(f'{q["id"]}\t{said}\t{q["owner"]}' + (f' ({q["environment"]})' if q["environment"] else ""))
+        print(f'  {q["question"]}')
+        for key in q["requirements"].split():
+            r = by_key.get(key, {})
+            print(f'  {key}\t{r.get("status", "?")}' + (f'\t{r["evidence"]}' if r.get("evidence") else ""))
+        if q["answer"]:
+            print(f'  answer: {q["answer"]} by {q["answered_by"]} on {q["answered_at"]} ({BASES.get(q["basis"], q["basis"])})'
+                  + (f': {q["note"]}' if q["note"] else ""))
+    return 0
+
+
+def question_problems(repo, rows, complete):
+    """questions.csv names real rows and records every answer's who, when and basis; with --complete, every unverifiable row is asked."""
+    keys = {f'{r["standard"]}:{r["id"]}' for r in rows}
+    qs, out = load_questions(repo), []
+    for q in qs:
+        where = f'security/questions.csv {q["id"]}'
+        if not q["question"] or not q["owner"]:
+            out.append(f"{where}: needs a question and who can answer it")
+        out += [f"{where}: {k} is not a row of requirements.csv" for k in q["requirements"].split() if k not in keys]
+        if q["answer"] not in ANSWERS + [""]:
+            out.append(f'{where}: answer "{q["answer"]}" is not {", ".join(ANSWERS)} or empty')
+        elif q["answer"] and (q["basis"] not in BASES or not q["answered_by"] or not q["answered_at"]):
+            out.append(f"{where}: an answer needs who gave it, when, and its basis ({', '.join(BASES)})")
+    if complete:
+        asked = {k for q in qs for k in q["requirements"].split()}
+        out += [f'{r["standard"]}:{r["id"]}: unverifiable, but no question in security/questions.csv asks anyone to verify it '
+                "(gap.py ask)" for r in rows if r["status"] == "unverifiable" and f'{r["standard"]}:{r["id"]}' not in asked]
+    return out
 
 
 def main(argv=None):
@@ -938,6 +1183,26 @@ def main(argv=None):
     p.add_argument("--new", help="what replaces it, so that the control no longer acts")
     p.add_argument("--batch", metavar="CSV", help="many probes, one baseline: a CSV with the header id,file,old,new")
     p.add_argument("--timeout", type=int, default=600)
+    p = sub.add_parser("ask", help="record a question only someone outside the code can answer, for one or more requirement rows")
+    p.add_argument("repo")
+    p.add_argument("requirements", nargs="+", metavar="REQ", help="standard:id of each row the answer settles")
+    p.add_argument("--question", required=True, help="one concrete question with a yes or no answer")
+    p.add_argument("--owner", required=True, help="who can answer it: a team or a role")
+    p.add_argument("--environment", default="", help="where it applies, such as production")
+    p = sub.add_parser("answer", help="record an answer with who gave it, when and on what basis, or import answers from the report page")
+    p.add_argument("repo")
+    p.add_argument("id", nargs="?", help="the question's id, such as Q3")
+    p.add_argument("--answer", choices=ANSWERS)
+    p.add_argument("--by", help="who answered")
+    p.add_argument("--basis", choices=list(BASES), help="owner: the owner's word; source: code or IaC; verified: configuration seen")
+    p.add_argument("--note")
+    p.add_argument("--from", dest="from_file", metavar="JSON", help="answers exported from the report page")
+    p = sub.add_parser("questions", help="list the questions for owners, grouped with the rows each one settles")
+    p.add_argument("repo")
+    p.add_argument("--open", action="store_true", help="only those without an answer, answered unknown, or due for review")
+    p = sub.add_parser("report", help="write the whole analysis as one self-contained HTML page, outside security/")
+    p.add_argument("repo")
+    p.add_argument("--out", help="the HTML file to write; default: the temporary folder, one file per repository")
     argv = sys.argv[1:] if argv is None else list(argv)
     split = argv.index("--") if argv[:1] == ["probe"] and "--" in argv else len(argv)
     args = ap.parse_args(argv[:split])
@@ -970,7 +1235,8 @@ def locked(repo, create):
 
 def run_command(args):
     code = {"init": init, "show": show, "set": set_, "files": files, "inventory": inventory,
-            "check": check, "probe": probe, "controls": controls}[args.cmd](args) or 0
+            "check": check, "probe": probe, "controls": controls, "report": report, "ask": ask, "answer": answer,
+            "questions": list_questions}[args.cmd](args) or 0
     if args.cmd in ("init", "files", "inventory"):
         ensure_ignored(args.repo, "security/")
     return code

@@ -32,6 +32,21 @@ class Interpreter(unittest.TestCase):
             _python.ensure(["x.py"])
         execv.assert_not_called()
 
+    def test_every_entry_script_starts_in_isolated_mode(self):
+        # `python3 -I` leaves the script's folder off the import path, so `_python` and the sibling modules were not found.
+        import subprocess
+        for script in sorted(SCRIPTS.glob("*.py")):
+            if '__name__ == "__main__"' in script.read_text():
+                done = subprocess.run([sys.executable, "-I", str(script), "--help"], capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, f"{script.name}: {done.stderr[-300:]}")
+
+    def test_the_handover_keeps_isolated_mode(self):
+        with mock.patch.object(_python.sys, "version_info", (3, 9, 6)), mock.patch.object(_python, "_isolated", lambda: True), \
+             mock.patch.object(_python.shutil, "which", lambda name: "/opt/py/bin/python3.12" if name == "python3.12" else None), \
+             mock.patch.object(_python, "_version", lambda path: (3, 12)), mock.patch.object(_python.os, "execv") as execv:
+            _python.ensure(["/skill/scripts/security.py", "--check"])
+        execv.assert_called_once_with("/opt/py/bin/python3.12", ["/opt/py/bin/python3.12", "-I", "/skill/scripts/security.py", "--check"])
+
     def test_every_entry_script_hands_over_first(self):
         for script in sorted(SCRIPTS.glob("*.py")):
             text = script.read_text()
@@ -120,6 +135,12 @@ class Candidates(unittest.TestCase):
         piped = subprocess.run(f"{sys.executable} {SCRIPTS / 'candidates.py'} {out / 'big.json'} --all | head -1",
                                shell=True, capture_output=True, text=True)
         self.assertNotIn("Traceback", piped.stderr)  # a reader that stops early is not an error
+        # 332 listed against 352 in report.json read as lost candidates; the difference was duplicates, and the list now says so.
+        doubled = findings + [{**findings[0], "id": f"SAST-9{n}", "duplicate_of": "SAST-0001"} for n in range(3)]
+        (out / "doubled.json").write_text(json.dumps({"findings": doubled}))
+        head = subprocess.run([sys.executable, str(SCRIPTS / "candidates.py"), str(out / "doubled.json")],
+                              capture_output=True, text=True).stdout.splitlines()[0]
+        self.assertEqual(head, "42 candidates, 3 rules; report.json holds 45, 3 of them duplicates of a listed candidate")
 
 
 class Sinks(unittest.TestCase):
@@ -155,6 +176,30 @@ class Sinks(unittest.TestCase):
             self.assertIn(place, out.stdout)
         for absent in ("web/src/api.ts", "tests/", "docs/", "src/worker.rs", "conformance-tests/"):
             self.assertNotIn(absent, out.stdout)
+
+    def test_rust_server_places_and_raised_authority_are_listed(self):
+        import subprocess
+        import tempfile
+        root = Path(tempfile.mkdtemp())
+        files = {
+            "src/ws.rs": "fn route(ws: WebSocketUpgrade) -> Response {\n    ws.on_upgrade(move |socket| serve(socket))\n}\n",
+            "src/files.rs": "fn app() -> Router {\n    Router::new().nest_service(\"/f\", ServeDir::new(root))\n}\n",
+            "src/import.rs": "fn load(r: impl Read) {\n    let mut a = tar::Archive::new(r);\n}\n",
+            "src/body.rs": "async fn read(b: Body) {\n    let bytes = axum::body::to_bytes(b, usize::MAX).await;\n}\n",
+            "src/export.rs": "fn export(ds: &Ds) {\n    let opt = opt.with_auth(Arc::new(Auth::for_root(Role::Owner)));\n}\n",
+            "src/cascade.rs": "fn repair(e: &Exec) {\n    let f = e.with_permissions_skipped(true);\n}\n",
+            "app/admin.py": "def run(db):\n    with sudo(db):\n        purge()\n",
+            "src/plain.rs": "fn route(user: &User) {\n    if user.is_root() { deny(); }\n}\n",
+        }
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        out = subprocess.run([sys.executable, str(SCRIPTS / "sinks.py"), str(root)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        listed = {line.split()[0] for line in out.stdout.splitlines() if line.startswith("  ")}
+        self.assertEqual(listed, {"src/ws.rs:2", "src/files.rs:2", "src/import.rs:2", "src/body.rs:2",
+                                  "src/export.rs:2", "src/cascade.rs:2", "app/admin.py:2"})
+        self.assertIn("== elevated: 3 places", out.stdout)
 
 
 class ToolchainPython(unittest.TestCase):

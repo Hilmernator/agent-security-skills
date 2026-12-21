@@ -1,0 +1,423 @@
+{
+ "standard": "cloud",
+ "name": "Cloud and cluster infrastructure requirements, one chapter per control area, each naming the NIST SP 800-53 control it applies",
+ "version": "1",
+ "revision": null,
+ "source": "Written for this skill, for infrastructure that is defined in code (Terraform and OpenTofu, CloudFormation and CDK, Bicep and ARM templates, Kubernetes manifests, Helm charts). Sections name the control of NIST SP 800-53 Rev. 5.2.0 each requirement applies (https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final; titles checked against the OSCAL catalog of usnistgov/oscal-content at 5006f18c8047643eaa70e35dd0d20a58bcc41856). No text of NIST, of a cloud provider or of a benchmark is copied.",
+ "license": "MIT, as the rest of this repository",
+ "requirements": [
+  {
+   "id": "N1.1",
+   "chapter": "N1 Boundaries and guardrails",
+   "section": "SC-7(21) Isolation of System Components",
+   "level": 2,
+   "text": "Verify that production, the other environments and unrelated workloads are separated by the provider's hard boundary (an account, a subscription, a project, a cluster of their own), so that an identity or a network path in one does not reach another unless a named grant says so."
+  },
+  {
+   "id": "N1.2",
+   "chapter": "N1 Boundaries and guardrails",
+   "section": "SC-3 Security Function Isolation",
+   "level": 2,
+   "text": "Verify that the audit log store, the security tooling, the backups and the infrastructure state live in a boundary of their own (a log archive account, a security project, a separate vault) that the administrators of a workload cannot change or delete."
+  },
+  {
+   "id": "N1.3",
+   "chapter": "N1 Boundaries and guardrails",
+   "section": "CM-6 Configuration Settings",
+   "level": 2,
+   "text": "Verify that guardrails set above the workload (service or resource control policies, policy assignments that deny, organisation policy constraints, cluster admission policies) stop what no workload should ever do: switching off audit logging or detection, making data public, creating long-lived keys, leaving the approved regions. No level below them exempts itself."
+  },
+  {
+   "id": "N1.4",
+   "chapter": "N1 Boundaries and guardrails",
+   "section": "AC-6 Least Privilege",
+   "level": 2,
+   "text": "Verify that the organisation's management account, root tenant or organisation node runs no workloads and holds no workload data, since guardrails do not bind it and it controls every boundary below it."
+  },
+  {
+   "id": "N1.5",
+   "chapter": "N1 Boundaries and guardrails",
+   "section": "AC-4 Information Flow Enforcement",
+   "level": 3,
+   "text": "Verify that a data perimeter is in force: the organisation's identities can reach only the organisation's resources, and its resources accept only its identities and expected networks (resource control policies with organisation conditions, a service perimeter, principal access boundaries), so that a stolen credential does not work from outside and data cannot be copied to a foreign account."
+  },
+  {
+   "id": "N2.1",
+   "chapter": "N2 Identities and credentials",
+   "section": "IA-5 Authenticator Management",
+   "level": 1,
+   "text": "Verify that no workload, pipeline or integration authenticates with a long-lived static credential where the platform offers a short-lived one: no access keys of IAM users, no downloadable service account keys, no storage account keys or connection strings that carry one, no client secrets of app registrations. Roles, managed identities and workload identity federation take their place."
+  },
+  {
+   "id": "N2.2",
+   "chapter": "N2 Identities and credentials",
+   "section": "IA-2 Identification and Authentication (Organizational Users)",
+   "level": 1,
+   "text": "Verify that people reach the platform only through the identity provider, with multi-factor authentication and temporary sessions: no local users with console passwords, no shared administrator accounts, and the root or break-glass accounts hold no access keys."
+  },
+  {
+   "id": "N2.3",
+   "chapter": "N2 Identities and credentials",
+   "section": "IA-9 Service Identification and Authentication",
+   "level": 1,
+   "text": "Verify that each workload (a function, a service, a task, a virtual machine, a pod) runs as an identity of its own, never as a default service account, a compute default identity, the node's role or a role shared with unrelated workloads."
+  },
+  {
+   "id": "N2.4",
+   "chapter": "N2 Identities and credentials",
+   "section": "IA-9 Service Identification and Authentication",
+   "level": 2,
+   "text": "Verify that every federation trust (a pipeline's OIDC provider, a workload identity pool, a cluster's service account federation) names the exact subject it accepts (the repository and the branch or environment, the namespace and the service account) and the audience, with no wildcard that lets another customer of the same issuer in."
+  },
+  {
+   "id": "N2.5",
+   "chapter": "N2 Identities and credentials",
+   "section": "AC-3 Access Enforcement",
+   "level": 1,
+   "text": "Verify that every trust policy and resource policy that lets another account, a third party or a provider's service act names that principal exactly and carries the condition that stops a confused deputy (an external ID, the source account or the source resource); none trusts `*`, every authenticated user, or a whole foreign account without a condition."
+  },
+  {
+   "id": "N3.1",
+   "chapter": "N3 Permissions",
+   "section": "AC-6 Least Privilege",
+   "level": 1,
+   "text": "Verify that no workload identity, pipeline identity or ordinary user holds full control: all actions on all resources, a built-in administrator, owner or editor role, or cluster-admin."
+  },
+  {
+   "id": "N3.2",
+   "chapter": "N3 Permissions",
+   "section": "AC-6 Least Privilege",
+   "level": 2,
+   "text": "Verify that each policy names the actions and the resources its workload uses; a wildcard in an action or a resource stands only where a condition or a narrower boundary confines it, and a deny with exceptions lists them by name."
+  },
+  {
+   "id": "N3.3",
+   "chapter": "N3 Permissions",
+   "section": "AC-6(10) Prohibit Non-privileged Users from Executing Privileged Functions",
+   "level": 1,
+   "text": "Verify that no identity below administrator can raise its own privilege: write or attach policies and role assignments, edit a trust policy, pass a stronger role to compute it can start, mint keys or tokens for another identity, add a credential to an application, or change the code or configuration of something that runs with more rights."
+  },
+  {
+   "id": "N3.4",
+   "chapter": "N3 Permissions",
+   "section": "AC-2 Account Management",
+   "level": 3,
+   "text": "Verify that standing administrator rights are few: privileged roles are assigned to groups and activated for a limited time with approval, and each assignment made directly to a person or a service is listed with its reason."
+  },
+  {
+   "id": "N4.1",
+   "chapter": "N4 Network exposure",
+   "section": "SC-7 Boundary Protection",
+   "level": 1,
+   "text": "Verify that no administrative or data port is reachable from the whole internet (remote shell and remote desktop, databases, caches, queues, search, the cluster API and the kubelet, dashboards and metrics): every rule of a security group, a network security group or a firewall that allows one of them names the source ranges or the source group."
+  },
+  {
+   "id": "N4.2",
+   "chapter": "N4 Network exposure",
+   "section": "SC-7 Boundary Protection",
+   "level": 1,
+   "text": "Verify that only what must be reached from the internet has a public address: instances, databases, cluster nodes and internal services sit in private subnets without public addresses, and managed services (storage, key vaults, databases, registries, model endpoints) have public network access off or limited to named networks, with a private endpoint."
+  },
+  {
+   "id": "N4.3",
+   "chapter": "N4 Network exposure",
+   "section": "SC-7(5) Deny by Default — Allow by Exception",
+   "level": 2,
+   "text": "Verify that every network segment starts from deny: the default network, the default security group and the default firewall rules allow nothing and are not used, every subnet has its filter attached, and each allow rule names a source, a destination and a port."
+  },
+  {
+   "id": "N4.4",
+   "chapter": "N4 Network exposure",
+   "section": "AC-4 Information Flow Enforcement",
+   "level": 2,
+   "text": "Verify that outbound traffic is confined: a workload reaches only the destinations it needs (egress rules, a proxy or firewall with an allow list, filtered DNS), provider APIs are reached through private endpoints whose policy admits only the owner's identities and resources, and no rule allows every protocol to every address without a stated reason."
+  },
+  {
+   "id": "N4.5",
+   "chapter": "N4 Network exposure",
+   "section": "SC-8 Transmission Confidentiality and Integrity",
+   "level": 1,
+   "text": "Verify that every public entry point (a load balancer listener, an API gateway, a CDN, an ingress) serves TLS with a current minimum version and redirects or refuses plain HTTP, and that traffic between the entry point, the services and the data stores is encrypted as well."
+  },
+  {
+   "id": "N4.6",
+   "chapter": "N4 Network exposure",
+   "section": "SC-5 Denial-of-service Protection",
+   "level": 2,
+   "text": "Verify that every public entry point has request limits in front of it (a web application firewall, rate limiting or throttling at the gateway, quotas per client), and that scaling has an upper bound, so that a flood cannot run up unlimited cost."
+  },
+  {
+   "id": "N5.1",
+   "chapter": "N5 Data stores and keys",
+   "section": "AC-3 Access Enforcement",
+   "level": 1,
+   "text": "Verify that no bucket, container, file share, snapshot, machine image, database, queue or registry can be read or written by anonymous or by every authenticated user: the account-level or organisation-level block on public access is on, access control lists are off, and no resource policy names the principal `*` without a condition that confines it."
+  },
+  {
+   "id": "N5.2",
+   "chapter": "N5 Data stores and keys",
+   "section": "SC-28 Protection of Information at Rest",
+   "level": 1,
+   "text": "Verify that every store of data is encrypted at rest: databases, disks and volumes, buckets, queues and streams, log groups, snapshots and backups."
+  },
+  {
+   "id": "N5.3",
+   "chapter": "N5 Data stores and keys",
+   "section": "SC-12 Cryptographic Key Establishment and Management",
+   "level": 2,
+   "text": "Verify that sensitive data is encrypted with keys the owner manages, that each key's policy admits only the identities that need it, that those who administer a key are not those who use it, that rotation is on, and that a key cannot be deleted at once (a deletion window, soft delete with purge protection)."
+  },
+  {
+   "id": "N5.4",
+   "chapter": "N5 Data stores and keys",
+   "section": "SC-8 Transmission Confidentiality and Integrity",
+   "level": 1,
+   "text": "Verify that every data store refuses plaintext connections: a bucket policy that denies requests without TLS, a database parameter that requires TLS, in-transit encryption on caches and queues, and a minimum TLS version on storage accounts and endpoints."
+  },
+  {
+   "id": "N5.5",
+   "chapter": "N5 Data stores and keys",
+   "section": "IA-5 Authenticator Management",
+   "level": 2,
+   "text": "Verify that data stores authenticate their clients by identity (IAM database authentication, a managed identity, directory-only authentication), and that shared keys, local administrator accounts and anonymous modes are switched off where the service allows it."
+  },
+  {
+   "id": "N6.1",
+   "chapter": "N6 Secrets",
+   "section": "IA-5(7) No Embedded Unencrypted Static Authenticators",
+   "level": 1,
+   "text": "Verify that no secret value stands in infrastructure code: not in a resource argument, a variable default, a parameter or values file, a startup or user-data script, the environment of a function, a task or a pod, a ConfigMap, or an output. The code refers to an entry in a secrets store that is read at run time."
+  },
+  {
+   "id": "N6.2",
+   "chapter": "N6 Secrets",
+   "section": "IA-5 Authenticator Management",
+   "level": 2,
+   "text": "Verify that each secret in the secrets store can be read only by the workload identity that uses it, has rotation configured where the service supports it, and is not copied into logs, state outputs or image layers; in a cluster, Secrets are encrypted at rest through a key service and only their own workload may get, list or watch them."
+  },
+  {
+   "id": "N7.1",
+   "chapter": "N7 Logging and detection",
+   "section": "AU-12 Audit Record Generation",
+   "level": 1,
+   "text": "Verify that the control-plane audit log is on for every account, subscription or project and every region in use, global services and management events included (an organisation or multi-region trail, an exported activity log, an organisation log sink, the cluster's API audit log)."
+  },
+  {
+   "id": "N7.2",
+   "chapter": "N7 Logging and detection",
+   "section": "AU-2 Event Logging",
+   "level": 2,
+   "text": "Verify that access to sensitive data and the traffic around it is logged: data-plane events of the stores that hold sensitive data (object reads, key use, secret reads, database audit), access logs of load balancers and gateways, network flow logs and DNS query logs."
+  },
+  {
+   "id": "N7.3",
+   "chapter": "N7 Logging and detection",
+   "section": "AU-9 Protection of Audit Information",
+   "level": 2,
+   "text": "Verify that logs are delivered to a store that the administrators of the logged workload cannot alter or delete: another account or project, write-once retention (an object lock, a locked retention policy, an immutable store), integrity validation, and a policy that admits only the delivering service."
+  },
+  {
+   "id": "N7.4",
+   "chapter": "N7 Logging and detection",
+   "section": "AU-11 Audit Record Retention",
+   "level": 2,
+   "text": "Verify that every log store states a retention period that the owner chose to cover an investigation; no log group, bucket or workspace is left at a short default, or at never-expire, without that decision."
+  },
+  {
+   "id": "N7.5",
+   "chapter": "N7 Logging and detection",
+   "section": "SI-4 System Monitoring",
+   "level": 2,
+   "text": "Verify that the provider's threat detection and configuration recording are on in every account, subscription or project and every region in use, and that their findings reach someone: a notification target, a ticket queue or a central security account."
+  },
+  {
+   "id": "N7.6",
+   "chapter": "N7 Logging and detection",
+   "section": "SI-4 System Monitoring",
+   "level": 2,
+   "text": "Verify that an alert fires on the events that switch protection off or raise privilege: the audit log stopped or changed, a root or break-glass sign-in, a policy or role assignment changed, a key scheduled for deletion, public access opened on a store, a lock or a backup removed."
+  },
+  {
+   "id": "N8.1",
+   "chapter": "N8 Backup and recovery",
+   "section": "CP-9 System Backup",
+   "level": 1,
+   "text": "Verify that every stateful resource (a database, a volume, a bucket that holds primary data, a cluster's state) has automatic backups, point-in-time recovery or versioning, with a stated retention."
+  },
+  {
+   "id": "N8.2",
+   "chapter": "N8 Backup and recovery",
+   "section": "CP-9 System Backup",
+   "level": 2,
+   "text": "Verify that the backups cannot be deleted or shortened by the administrators of the workload they protect: they are copied to another account, subscription or project, or kept in a locked vault (a lock that an administrator cannot lift, an immutable vault with a second approver, a locked retention), and the right to delete them is held by other people."
+  },
+  {
+   "id": "N8.3",
+   "chapter": "N8 Backup and recovery",
+   "section": "CP-10 System Recovery and Reconstitution",
+   "level": 1,
+   "text": "Verify that no single call and no single run of `destroy` removes what cannot be rebuilt: production databases, buckets with primary data, keys and key vaults, log stores and backup vaults have deletion protection, soft delete or purge protection, a final snapshot, or a lifecycle rule that prevents their destruction."
+  },
+  {
+   "id": "N8.4",
+   "chapter": "N8 Backup and recovery",
+   "section": "CP-4 Contingency Plan Testing",
+   "level": 3,
+   "text": "Verify that restoring from backup is exercised: a scheduled restore test or a documented drill exists, with its date and the time it took."
+  },
+  {
+   "id": "N9.1",
+   "chapter": "N9 Machines and containers",
+   "section": "IA-5 Authenticator Management",
+   "level": 1,
+   "text": "Verify that the instance metadata service cannot hand a workload's credentials to a forged request: virtual machines and node groups require the session-token version with a hop limit that keeps answers out of containers, and pods are blocked from the node's metadata address."
+  },
+  {
+   "id": "N9.2",
+   "chapter": "N9 Machines and containers",
+   "section": "SC-39 Process Isolation",
+   "level": 1,
+   "text": "Verify that no container runs privileged, shares the host's network, process or IPC namespace, mounts a host path that holds credentials or system files, or mounts the container runtime's socket; each exception is a named system component in a namespace of its own."
+  },
+  {
+   "id": "N9.3",
+   "chapter": "N9 Machines and containers",
+   "section": "CM-7 Least Functionality",
+   "level": 2,
+   "text": "Verify that containers run as a non-root user with privilege escalation off, every capability dropped apart from those named, the runtime's default seccomp profile and a read-only root filesystem, in every container list of the pod or task definition (init and ephemeral containers included)."
+  },
+  {
+   "id": "N9.4",
+   "chapter": "N9 Machines and containers",
+   "section": "SC-6 Resource Availability",
+   "level": 2,
+   "text": "Verify that every container has CPU and memory limits, every tenant or namespace has a quota, and functions and scaling groups have a concurrency or size ceiling, so that one workload cannot starve the others or the node."
+  },
+  {
+   "id": "N9.5",
+   "chapter": "N9 Machines and containers",
+   "section": "SI-7 Software, Firmware, and Information Integrity",
+   "level": 2,
+   "text": "Verify that deployed images are named by digest or admitted only with a verified signature, come from a private, scanned registry that the owner controls, and that no manifest deploys a mutable tag such as `latest`."
+  },
+  {
+   "id": "N9.6",
+   "chapter": "N9 Machines and containers",
+   "section": "AC-17 Remote Access",
+   "level": 1,
+   "text": "Verify that administrative access to machines and containers goes through an identity-aware, logged channel (a session manager, a bastion service, an identity-aware proxy, an operating-system login tied to the directory), not through SSH keys or passwords set in the template and an open port."
+  },
+  {
+   "id": "N9.7",
+   "chapter": "N9 Machines and containers",
+   "section": "SI-2 Flaw Remediation",
+   "level": 2,
+   "text": "Verify that machine images, node groups, cluster versions and managed runtimes are on supported versions and are patched without a person having to remember it: automatic minor upgrades, a node image update channel, a rebuild schedule for images."
+  },
+  {
+   "id": "N9.8",
+   "chapter": "N9 Machines and containers",
+   "section": "SC-39 Process Isolation",
+   "level": 3,
+   "text": "Verify that code the owner does not trust (tenant-supplied code, build jobs for outside contributions, code written by a model) runs behind a boundary stronger than a shared kernel: a sandboxed runtime, a micro virtual machine, or a dedicated node pool with no credentials on it."
+  },
+  {
+   "id": "N10.1",
+   "chapter": "N10 Clusters",
+   "section": "SC-7 Boundary Protection",
+   "level": 1,
+   "text": "Verify that the cluster's API endpoint is private or limited to named networks, that anonymous access is off, and that the kubelet, etcd and dashboard ports cannot be reached from workloads or from outside."
+  },
+  {
+   "id": "N10.2",
+   "chapter": "N10 Clusters",
+   "section": "IA-2 Identification and Authentication (Organizational Users)",
+   "level": 1,
+   "text": "Verify that people and pipelines reach the cluster through the identity provider with short-lived credentials: no static token files, shared client certificates or local administrator accounts, and nobody is bound to `system:masters`."
+  },
+  {
+   "id": "N10.3",
+   "chapter": "N10 Clusters",
+   "section": "AC-6 Least Privilege",
+   "level": 1,
+   "text": "Verify that no role binding gives a workload's service account, a tenant or a broad group (`system:authenticated`, `system:unauthenticated`, every service account) cluster-admin, wildcard verbs or resources, or a right that is worth as much: `escalate`, `bind`, `impersonate`, `nodes/proxy`, creating pods or `pods/exec` in a namespace that holds stronger service accounts, `serviceaccounts/token`, reading Secrets across namespaces, patching namespaces or admission configuration."
+  },
+  {
+   "id": "N10.4",
+   "chapter": "N10 Clusters",
+   "section": "CM-6 Configuration Settings",
+   "level": 1,
+   "text": "Verify that every namespace that runs workloads enforces a pod security level (the admission label at `baseline` or `restricted`, or an admission policy that does the same) on the current version, and that those who deploy into a namespace cannot change its label."
+  },
+  {
+   "id": "N10.5",
+   "chapter": "N10 Clusters",
+   "section": "SC-7(5) Deny by Default — Allow by Exception",
+   "level": 1,
+   "text": "Verify that every namespace has a network policy that denies all ingress and all egress by default with named exceptions, that the cluster's network plugin enforces policies, and that no selector is empty or wider than meant (an empty namespace selector matches every namespace)."
+  },
+  {
+   "id": "N10.6",
+   "chapter": "N10 Clusters",
+   "section": "IA-5 Authenticator Management",
+   "level": 2,
+   "text": "Verify that a service account token is mounted only into pods that call the cluster API, that workloads do not run as the `default` service account, and that no long-lived token Secret exists for a service account."
+  },
+  {
+   "id": "N10.7",
+   "chapter": "N10 Clusters",
+   "section": "AC-3 Access Enforcement",
+   "level": 2,
+   "text": "Verify that each admission webhook or policy that enforces security fails closed, covers every container list and the subresources that can change a running pod, decides on nothing its submitter can set (their own labels or annotations), exempts no namespace that a tenant can create or label, and can be reached only from the API server."
+  },
+  {
+   "id": "N10.8",
+   "chapter": "N10 Clusters",
+   "section": "SC-4 Information in Shared System Resources",
+   "level": 2,
+   "text": "Verify that the tenants of one cluster are confined to their namespaces: each has quotas and limit ranges, cannot create cluster-scoped objects or use another tenant's hostnames, storage, priority classes or nodes, and the delivery controller applies each tenant's manifests as that tenant's own service account, not with its own cluster-wide rights."
+  },
+  {
+   "id": "N10.9",
+   "chapter": "N10 Clusters",
+   "section": "IA-9 Service Identification and Authentication",
+   "level": 2,
+   "text": "Verify that pods get cloud credentials per service account through the platform's workload identity, and that the node's own cloud role is limited to what the node itself needs (pulling images, joining the cluster, writing logs)."
+  },
+  {
+   "id": "N11.1",
+   "chapter": "N11 Infrastructure code and its changes",
+   "section": "SC-28 Protection of Information at Rest",
+   "level": 1,
+   "text": "Verify that infrastructure state (state files, plans, stack assets) is kept in a remote backend that is private, encrypted, versioned and locked against concurrent writes, readable only by the deploying identity and its administrators, and that no state file, plan or variables file with secrets is committed."
+  },
+  {
+   "id": "N11.2",
+   "chapter": "N11 Infrastructure code and its changes",
+   "section": "CM-5 Access Restrictions for Change",
+   "level": 2,
+   "text": "Verify that the identity that applies infrastructure changes is separate for each environment, holds only what its stacks manage, can be assumed only by the protected pipeline (a federated trust that names the branch or environment), and that the bootstrap resources it rests on (the state store, the deployment roles, the asset bucket) admit no other principal."
+  },
+  {
+   "id": "N11.3",
+   "chapter": "N11 Infrastructure code and its changes",
+   "section": "SI-7 Software, Firmware, and Information Integrity",
+   "level": 2,
+   "text": "Verify that modules, providers, charts and templates taken from elsewhere are pinned to an exact version or commit, with their checksums in a committed lock file, and come from named sources."
+  },
+  {
+   "id": "N11.4",
+   "chapter": "N11 Infrastructure code and its changes",
+   "section": "CM-3 Configuration Change Control",
+   "level": 2,
+   "text": "Verify that every infrastructure change is checked by a policy or misconfiguration scan before it is applied, that a failed check blocks the change, and that each inline suppression or ignore entry carries its reason."
+  },
+  {
+   "id": "N11.5",
+   "chapter": "N11 Infrastructure code and its changes",
+   "section": "CM-2 Baseline Configuration",
+   "level": 2,
+   "text": "Verify that what runs is what the code says: changes are applied only by the pipeline, drift is detected (a scheduled plan, a configuration recorder, a reconciling controller), and the resources the code relies on but does not define (an existing network, an organisation policy, a shared role) are listed so that they can be checked where they live."
+  }
+ ]
+}

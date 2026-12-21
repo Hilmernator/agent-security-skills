@@ -106,6 +106,26 @@ class IacTests(unittest.TestCase):
                 iac.extra_files(self.target, [name])
         self.assertEqual(self.run_scan([], changed={"a.py"}, paths=["."])["status"], "incomplete")
 
+    def test_the_gap_names_the_files_without_evaluation_evidence(self):
+        # A reviewer read "Expected IaC files have no evaluation evidence" as "the Terraform was not checked";
+        # the Terraform was, and the one file without evidence was an Azure template.
+        (self.target / "Dockerfile").write_text("FROM alpine:3.20\nUSER 1000\n")
+        (self.target / "main.tf").write_text('resource "aws_s3_bucket" "b" {}\n')
+        (self.target / "azuredeploy.json").write_text('{"resources": [{"apiVersion": "2023-01-01"}]}')
+        def fake(argv, **kwargs):
+            passed = [{"ID": "X-1", "Severity": "LOW", "Status": "PASS"}]
+            result = {"SchemaVersion": 2, "Results": [{"Target": "Dockerfile", "Type": "dockerfile", "Misconfigurations": passed},
+                                                      {"Target": "main.tf", "Type": "terraform", "Misconfigurations": passed}]}
+            Path(argv[argv.index("--output") + 1]).write_text(json.dumps(result))
+            return subprocess.CompletedProcess(argv, 0)
+        with patch.object(iac, "checked_executable", return_value="fake-trivy"), patch.object(iac.subprocess, "run", side_effect=fake):
+            report = self.run_scan(["Dockerfile", "main.tf", "azuredeploy.json"])
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["coverage"]["missing_expected_paths"], ["azuredeploy.json"])
+        gap = next(gap for gap in report["coverage"]["gaps"] if "no evaluation evidence" in gap)
+        self.assertIn("azuredeploy.json", gap)
+        self.assertIn("2 other files were evaluated", gap)
+
     def test_fake_process_partial_findings_errors_suppression_and_env(self):
         (self.target / "Dockerfile").write_text("FROM alpine\n# trivy:ignore:DS-0002\nUSER root\n")
         (self.target / "trivy.yaml").write_text("must not load")
@@ -187,6 +207,29 @@ class RealIacTests(unittest.TestCase):
         (self.target / "Dockerfile").write_text("FROM alpine:3.20\nUSER 1000\nHEALTHCHECK CMD echo ok\n")
         report = iac.run(self.target, ["Dockerfile"], [], safe, os.environ, 30)
         self.assertEqual(report["status"], "no-findings", report)
+
+    def test_real_helm_chart_is_rendered_and_a_missing_dependency_is_a_gap(self):
+        # Trivy refused a whole chart when one dependency was not vendored; the rest is now rendered and checked.
+        files = {
+            "deploy/app/Chart.yaml": "apiVersion: v2\nname: app\nversion: 0.1.0\ndependencies:\n  - name: sub\n    version: 0.1.0\n"
+                                     "  - name: remote\n    version: 1.0.0\n    repository: https://charts.example.invalid\n",
+            "deploy/app/values.yaml": "image: alpine:3.20\n",
+            "deploy/app/templates/_helpers.tpl": '{{- define "app.name" -}}app{{- end -}}\n',
+            "deploy/app/templates/pod.yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {{ include \"app.name\" . }}\nspec:\n"
+                                             "  hostNetwork: true\n  containers:\n    - name: c\n      image: {{ .Values.image }}\n"
+                                             "      securityContext:\n        privileged: true\n",
+            "deploy/app/charts/sub/Chart.yaml": "apiVersion: v2\nname: sub\nversion: 0.1.0\n",
+        }
+        for name, text in files.items():
+            (self.target / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / name).write_text(text)
+        report = self.run_scan(sorted(files))
+        self.assertIn("helm", {f["metadata"]["iac_type"] for f in report["findings"]}, report)
+        gaps = " ".join(report["coverage"]["gaps"])
+        self.assertIn("remote", gaps)
+        self.assertNotIn("sub)", gaps)
+        self.assertEqual(report["coverage"]["missing_expected_paths"], [])
+        self.assertNotIn("charts.example.invalid", json.dumps(report["findings"]))
 
     def test_real_parse_error_and_ignored_cdk_template(self):
         (self.target / "main.tf").write_text('resource "bad" { INVALID ???')

@@ -9,11 +9,14 @@ assertion, `judged` when the agent read the code but no proof ran, `scanner` whe
 still a signal nobody could judge (needs-review or unreviewed).
 """
 
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 from collections import Counter
 import html
 import json
-import os
+import re
 from pathlib import Path
 import tempfile
 
@@ -208,7 +211,10 @@ def merge(report, assessments, groups=None, hunted=None, proofs=None):
     for item in expanded:
         if item["id"] not in id_set or item["id"] in by_id:
             raise ValueError(f"Unknown or duplicate assessment ID: {str(item['id'])[:40]}")
-        validate_assessment(item)
+        try:
+            validate_assessment(item)
+        except ValueError as error:  # with dozens of assessments, the message alone did not say which one
+            raise ValueError(f"{item['id']}: {error}") from None
         by_id[item["id"]] = item
     if proofs is not None and not isinstance(proofs, dict):
         raise ValueError("Proofs must be an object keyed by finding ID")
@@ -257,6 +263,57 @@ def merge(report, assessments, groups=None, hunted=None, proofs=None):
                         "false_positive_scanner_findings": counts.get("false-positive", 0)}}
 
 
+LEAD_STOP = set("that this with from into without when which have does not for are its can their they them than then also only each other every where what while user users any all the and".split())
+
+
+def unrecorded_leads(folder, review):
+    """Leads in the subagents' leads-*.json that reached no finding: (leads, lead files that could not be read).
+
+    A lead is recorded when it carries the ID of a finding, when a finding or an assessment's evidence is in the same
+    file within a few lines of it, or when a finding in that file says the same (at least 40 % of the lead's title words
+    are in the finding's title or evidence: subagents and the reviewer cite different lines of one function). A lead its subagent dismissed is left out. What is listed was handed back by a
+    subagent and is in no later file, so nobody decided it."""
+    known = {row["scanner_finding"]["id"] for row in review["findings"]}
+    places = [(row["scanner_finding"]["path"], row["scanner_finding"].get("line") or 0) for row in review["findings"]
+              if row["scanner_finding"]["id"].startswith("AGENT-") or row["assessment"]["disposition"] != "unreviewed"]
+    places += [(ref["path"], ref["line"]) for row in review["findings"] for ref in row["assessment"].get("evidence_refs") or []]
+
+    def clean(path):
+        return str(path).replace("\\", "/").removeprefix("./")
+    by_path, said = {}, {}
+    for path, line in places:
+        by_path.setdefault(clean(path), []).append(line)
+
+    def words(text):
+        return set(re.findall(r"[a-z_][a-z0-9_]{3,}", str(text).lower())) - LEAD_STOP
+    for row in review["findings"]:
+        finding = row["scanner_finding"]
+        if finding["id"].startswith("AGENT-") or row["assessment"]["disposition"] != "unreviewed":
+            said.setdefault(clean(finding["path"]), []).append(
+                words(finding.get("title") or finding["rule"]) | words(row["assessment"].get("evidence", "")))
+    leads, unreadable = [], []
+    for file in sorted(folder.glob("leads-*.json")):
+        try:
+            data = json.loads(file.read_text())
+        except (OSError, ValueError):
+            unreadable.append(file.name)
+            continue
+        items = data if isinstance(data, list) else [x for v in data.values() if isinstance(v, list) for x in v] if isinstance(data, dict) else []
+        for item in items:
+            if not isinstance(item, dict) or not item.get("path") or type(item.get("line")) is not int:
+                continue
+            disposition = str(item.get("disposition") or item.get("suggested_disposition") or "none given")
+            if disposition == "false-positive" or item.get("id") in known:
+                continue
+            first, last = item["line"] - 3, (item.get("end_line") if type(item.get("end_line")) is int else item["line"]) + 3
+            title = words(item.get("title", ""))
+            if not any(first <= line <= last for line in by_path.get(clean(item["path"]), [])) and not any(
+                    title and len(title & other) >= 0.4 * len(title) for other in said.get(clean(item["path"]), [])):
+                leads.append({"path": clean(item["path"]), "line": item["line"], "disposition": disposition, "file": file.name,
+                              "title": str(item.get("title") or item.get("id") or "no title")[:300]})
+    return leads, unreadable
+
+
 def markdown(review):
     def safe(value):
         return html.escape(str(value), quote=False).replace("|", "&#124;").replace("`", "&#96;").replace("\n", "<br>").replace("\r", "")
@@ -301,6 +358,11 @@ def markdown(review):
         for issue in unresolved:
             lines.append(f"- {safe(issue['id'])} ({safe(issue['disposition'])}, {safe(', '.join(issue['finding_ids']))}): "
                          f"{safe(issue['title'])}. {safe(issue['evidence'])} Next step: {safe(issue['recommendation'])}")
+    if review.get("unrecorded_leads") or review.get("unreadable_lead_files"):
+        lines += ["", "## Leads with no finding at their place (a subagent returned them and nobody decided them)", ""]
+        lines += [f"- {safe(lead['path'])}:{lead['line']} ({safe(lead['file'])}, {safe(lead['disposition'])}): {safe(lead['title'])}"
+                  for lead in review.get("unrecorded_leads", [])]
+        lines += [f"- {safe(name)} could not be read as JSON, so its leads are not counted" for name in review.get("unreadable_lead_files", [])]
     issue_ids = {finding_id: issue["id"] for issue in review["issues"] for finding_id in issue["finding_ids"]}
     lines += ["", "## All candidates (lossless appendix)", "",
               "| ID / Issue | Engine | Rule | Location | Scanner severity | AI disposition / tier / severity / confidence | Evidence / dismissal rationale / preconditions | Recommendation |",
@@ -345,8 +407,15 @@ def coverage_lines(scan):
                 line += "; no lockfile for " + ", ".join(coverage["manifests_without_lockfiles"])
             if child.get("database_refresh", {}).get("status") not in (None, "succeeded", "not-needed"):
                 line += f"; advisory refresh {child['database_refresh']['status']}"
-            gaps = coverage.get("gaps") or child.get("coverage_gaps") or []
-            line += "".join(f"; gap: {gap if isinstance(gap, str) else gap.get('reason', gap)}" for gap in gaps)
+            reasons = {}  # reason -> the paths it was recorded for; thousands of files share a few reasons
+            for gap in coverage.get("gaps") or child.get("coverage_gaps") or []:
+                reason, path = (gap, None) if isinstance(gap, str) else (gap.get("reason", gap), gap.get("path"))
+                reasons.setdefault(str(reason), []).append(path)
+            for reason, paths in reasons.items():
+                named = [path for path in paths if path]
+                where = (f" ({len(paths)} files: {', '.join(named[:3])}, ...)" if len(named) > 3
+                         else f" ({', '.join(named)})" if named else f" ({len(paths)} times)" if len(paths) > 1 else "")
+                line += f"; gap: {reason}{where}"
             lines.append(line)
     for gap in scan.get("coverage", {}).get("gaps", []):
         lines.append(f"gap: {gap}")
@@ -389,6 +458,8 @@ def main():
         assessments = optional(args.assessments, "assessments.json") or []
         review = merge(json.loads(args.report.read_text()), assessments, optional(args.groups, "groups.json"),
                        optional(args.agent_findings, "agent_findings.json"), optional(None, "proofs.json"))
+        review["unrecorded_leads"], review["unreadable_lead_files"] = unrecorded_leads(folder, review)
+        review["summary"]["unrecorded_leads"] = len(review["unrecorded_leads"])
         write_private(folder / "review.json", json.dumps(review, indent=2) + "\n")
         write_private(folder / "review.md", markdown(review))
         print(json.dumps({"review": str(folder / "review.md"), "counts": review["counts"], "summary": review["summary"]}))

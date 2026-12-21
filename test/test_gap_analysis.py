@@ -3,7 +3,10 @@ import contextlib
 import shutil
 import csv
 import io
+import datetime
+from html import escape as html_escape
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -25,9 +28,9 @@ def run(*argv):
 class Catalogs(unittest.TestCase):
     def test_counts_and_levels(self):
         cats = {p.stem: json.loads(p.read_text()) for p in (SKILL / "catalogs").glob("*.json")}
-        self.assertEqual({k: len(v["requirements"]) for k, v in cats.items()}, {"asvs": 345, "aisvs": 191, "aisvs-ac": 68, "masvs": 24, "cicd": 18, "design": 34})
+        self.assertEqual({k: len(v["requirements"]) for k, v in cats.items()}, {"asvs": 345, "aisvs": 191, "aisvs-ac": 68, "masvs": 24, "cicd": 18, "design": 34, "cloud": 59})
         for key, doc in cats.items():
-            if key not in ("cicd", "design"):  # written for this skill; the others are pinned upstream text
+            if key not in ("cicd", "design", "cloud"):  # written for this skill; the others are pinned upstream text
                 self.assertRegex(doc["revision"], r"^[0-9a-f]{40}$")
             for r in doc["requirements"]:
                 self.assertIn(r["level"], (1, 2, 3))
@@ -59,6 +62,32 @@ class Catalogs(unittest.TestCase):
             self.assertTrue(r["text"].startswith("Verify that "), r["id"])
         ids = [r["id"] for r in doc["requirements"]]
         self.assertEqual(len(ids), len(set(ids)))
+
+    def test_cloud_rows_have_one_chapter_per_control_area_and_name_their_control(self):
+        doc = json.loads((SKILL / "catalogs/cloud.json").read_text())
+        areas = ["N1 Boundaries and guardrails", "N2 Identities and credentials", "N3 Permissions", "N4 Network exposure",
+                 "N5 Data stores and keys", "N6 Secrets", "N7 Logging and detection", "N8 Backup and recovery",
+                 "N9 Machines and containers", "N10 Clusters", "N11 Infrastructure code and its changes"]
+        self.assertEqual(sorted({r["chapter"] for r in doc["requirements"]}), sorted(areas))
+        for r in doc["requirements"]:
+            self.assertRegex(r["id"], r"^N\d+\.\d+$")
+            self.assertTrue(r["chapter"].startswith(r["id"].split(".")[0] + " "), r["id"])
+            self.assertRegex(r["section"], r"^[A-Z]{2}-\d+(\(\d+\))? [A-Z]")  # the NIST SP 800-53 control it applies
+            self.assertTrue(r["text"].startswith("Verify that "), r["id"])
+        ids = [r["id"] for r in doc["requirements"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        repo = Path(tempfile.mkdtemp())
+        run("init", str(repo), "--select", "cloud:1")
+        with (repo / "security/requirements.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual({r["level"] for r in rows}, {"1"})
+        self.assertEqual(len(rows), sum(r["level"] == 1 for r in doc["requirements"]))
+        # a chapter is named by whole segments: N1 is not N10 or N11
+        run("init", str(repo), "--select", "cloud:3")
+        self.assertEqual(run("set", str(repo), "cloud:N1", "--status", "unverifiable", "--notes", "The organisation is set up outside this repository.")[0], 0)
+        with (repo / "security/requirements.csv").open() as f:
+            touched = {r["id"] for r in csv.DictReader(f) if r["status"] == "unverifiable"}
+        self.assertEqual(touched, {i for i in ids if i.startswith("N1.")})
 
 
 class Rows(unittest.TestCase):
@@ -369,11 +398,14 @@ class Coverage(unittest.TestCase):
 
 
 class Signals(unittest.TestCase):
-    def kinds(self, name, text):
+    def repo(self, name, text):
         repo = Path(tempfile.mkdtemp())
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
-        return {h["kind"] for h in gap.scan(repo)}
+        return repo
+
+    def kinds(self, name, text):
+        return {h["kind"] for h in gap.scan(self.repo(name, text))}
 
     def test_entry_points_beyond_http_servers_are_found(self):
         for name, line, kind in [
@@ -410,6 +442,131 @@ class Signals(unittest.TestCase):
         ]:
             self.assertIn(kind, self.kinds(name, line + "\n"), line)
 
+    def test_infrastructure_that_opens_a_way_in_or_grants_permission_is_found(self):
+        for name, line in [
+            ("deploy/network.tf", '    cidr_blocks = ["0.0.0.0/0"]'),
+            ("deploy/network.tf", "  ingress {"),
+            ("deploy/iam.tf", 'resource "aws_iam_role_policy" "app" {'),
+            ("deploy/iam.tf", '      "Action": "*",'),
+            ("deploy/iam.tf", '    actions   = ["s3:*"]'),
+            ("deploy/iam.tf", '      identifiers = ["*"]'),
+            ("deploy/iam.tf", "  assume_role_policy = data.aws_iam_policy_document.trust.json"),
+            ("deploy/compute.tf", '    http_tokens = "optional"'),
+            ("deploy/data.tf", "  publicly_accessible = true"),
+            ("deploy/data.tf", "  block_public_acls = false"),
+            ("deploy/live.tfvars", 'allowed_cidr = "::/0"'),
+            ("deploy/gcp.tf", '  members = ["allUsers"]'),
+            ("deploy/gcp.tf", '  role = "roles/editor"'),
+            ("deploy/policy.yaml", "      - allAuthenticatedUsers"),
+            ("deploy/azure.tf", '  source_address_prefix = "Internet"'),
+            ("deploy/main.bicep", "    publicNetworkAccess: 'Enabled'"),
+            ("template.yaml", "            Resource: '*'"),
+            ("template.yaml", "    Type: AWS::IAM::Role"),
+            ("lib/stack.ts", "    sg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(22));"),
+            ("lib/stack.ts", "    bucket.grantReadWrite(role);"),
+            ("stack/app.py", "        role.add_to_policy(iam.PolicyStatement(actions=actions, resources=resources))"),
+            ("k8s/rbac.yaml", "kind: ClusterRoleBinding"),
+            ("k8s/rbac.yaml", "  name: cluster-admin"),
+            ("k8s/rbac.yaml", '    verbs: ["*"]'),
+            ("k8s/rbac.yaml", '      - "*"'),
+            ("k8s/rbac.yaml", "    name: system:authenticated"),
+            ("k8s/app.yaml", "          privileged: true"),
+            ("k8s/app.yaml", "      hostNetwork: true"),
+            ("k8s/app.yaml", "        hostPath:"),
+            ("k8s/app.yaml", "            path: /var/run/docker.sock"),
+            ("k8s/hook.yaml", "    failurePolicy: Ignore"),
+            ("k8s/svc.yaml", "  type: LoadBalancer"),
+            ("k8s/np.yaml", "            cidr: 169.254.169.254/32"),
+        ]:
+            self.assertIn("infra", self.kinds(name, line + "\n"), line)
+
+    def test_infrastructure_lookalikes_are_left_out(self):
+        for name, line in [
+            ("deploy/network.tf", '    cidr_blocks = ["10.0.0.0/16"]'),
+            ("deploy/iam.tf", '    actions   = ["s3:GetObject"]'),
+            ("deploy/data.tf", '  bucket = "reports"'),
+            ("k8s/app.yaml", "          privileged: false"),
+            ("k8s/app.yaml", "kind: Deployment"),
+            ("k8s/svc.yaml", "  type: ClusterIP"),
+            ("src/app.py", "result = a * b"),
+            ("src/app.ts", 'const pattern = "*";'),
+            ("web/owners.vue", "const { store: allUsers } = useUserStore();"),
+            (".github/workflows/ci.yml", '      - "*"'),
+            ("docs/notes.md", "Open 0.0.0.0/0 only for the load balancer."),
+            ("web/admin/Users.vue", '      <v-select v-model="picked" :items="allUsers" />'),
+            ("web/List.svelte", '<Picker items="allUsers" />'),
+            ("web/users.html", '<user-list source="allUsers"></user-list>'),
+        ]:
+            self.assertNotIn("infra", self.kinds(name, line + "\n"), line)
+
+    def test_a_compose_file_that_publishes_a_port_or_shares_the_host_is_found(self):
+        for lines in [
+            '    ports:\n      - "5432:5432"',
+            "    ports:\n      - 8080:80",
+            "    ports:\n    - 8080:80",
+            '    ports:\n      # the admin page\n      - "127.0.0.1:8001:8001"',
+            '    ports:\n      - "[::1]:6001:6001"',
+            '    ports:\n      - "${WEB_PORT:-8080}:80"',
+            '    ports:\n      - "6060:6060/udp"',
+            '    ports: &web-ports\n      - "9090-9091:8080-8081"  # metrics',
+            '    ports: ["8080:80", "8443:443"]',
+            "    ports:\n      - target: 443\n        published: 8443",
+            "    network_mode: host",
+            '    pid: "host"',
+            "    ipc: host",
+            "    cap_add:",
+            "    security_opt:\n      - seccomp:unconfined",
+            "    volumes:\n      - /:/host:ro",
+        ]:
+            self.assertIn("infra", self.kinds("deploy/stack.prod.yaml", "services:\n  web:\n" + lines + "\n"), lines)
+
+    def test_compose_lookalikes_are_left_out(self):
+        for lines in [
+            '    entrypoint:\n      - "chown"\n      - "10001:10001"',  # an argument, not a port
+            '    ports:\n      - "8080:80"\n    command:\n      - "22:30"',
+            "    expose:\n      - \"8080\"",
+            "    volumes:\n      - ./data:/var/lib/app",
+            "    extra_hosts:\n      - \"db.internal:10.0.0.5\"",
+            "    pid: \"service:db\"",
+            "    network_mode: bridge",
+            "    user: \"1000:1000\"",
+        ]:
+            hits = [h for h in gap.scan(self.repo("deploy/compose.yaml", "services:\n  web:\n" + lines + "\n")) if h["kind"] == "infra"]
+            self.assertEqual([h["text"] for h in hits], ['- "8080:80"'] if "8080:80" in lines else [], lines)
+        self.assertNotIn("infra", self.kinds("k8s/app.yaml", "    ports:\n      - containerPort: 8080\n        name: http\n"))
+        self.assertNotIn("infra", self.kinds("content/posts.yaml", "- title: Hello\n  published: true\n"))
+        self.assertNotIn("infra", self.kinds("src/clock.py", "ports:\n  - 8080:80\n"))
+
+    def test_a_template_of_infrastructure_code_is_scanned_like_the_code_that_fills_it(self):
+        for name, line, kind in [
+            ("deploy/user-data.sh.tftpl", "ROLE=$(curl -s http://169.254.169.254/latest/meta-data/iam/security-credentials/)", "infra"),
+            ("deploy/user-data.sh.tftpl", "curl -fsSL https://get.example.com/install.sh | sh", "pipeline"),
+            ("deploy/user-data.sh.tftpl", 'export DATABASE_PASSWORD="${db_password}"', "auth"),
+            ("deploy/policy.json.tftpl", '      "Action": "*",', "infra"),
+            ("deploy/policy.json.tpl", '      "Resource": "*"', "infra"),
+        ]:
+            self.assertIn(kind, self.kinds(name, line + "\n"), line)
+
+    def test_the_line_that_hands_a_machine_its_boot_script_is_found(self):
+        for name, line in [
+            ("deploy/compute.tf", '  user_data = templatefile("${path.module}/user-data.sh.tftpl", { bucket = var.bucket })'),
+            ("deploy/compute.tf", "  user_data_base64 = data.cloudinit_config.boot.rendered"),
+            ("deploy/vm.tf", "  custom_data = base64encode(local.cloud_init)"),
+            ("deploy/gce.tf", '  metadata_startup_script = file("startup.sh")'),
+            ("deploy/gce.tf", "    startup-script = local.boot"),
+            ("template.yaml", "      UserData:"),
+            ("deploy/compute.tf", '  provisioner "remote-exec" {'),
+            ("deploy/main.bicep", "      customData: base64(cloudInit)"),
+            ("lib/stack.ts", "    const boot = ec2.UserData.forLinux();"),
+            ("stack/app.py", "        boot = ec2.UserData.for_linux()"),
+        ]:
+            self.assertIn("infra", self.kinds(name, line + "\n"), line)
+        for name, line in [
+            ("src/profile.py", "user_data = load(user_id)"),
+            ("config/app.yaml", "user_data_dir: /var/lib/app"),
+        ]:
+            self.assertNotIn("infra", self.kinds(name, line + "\n"), line)
+
     def test_vendored_code_and_licence_headers_raise_no_lines(self):
         repo = Path(tempfile.mkdtemp())
         for name in ("services/community/vendor/github.com/lib/x.go", "web/node_modules/a/index.js", "third_party/b.py"):
@@ -417,6 +574,25 @@ class Signals(unittest.TestCase):
             (repo / name).write_text("password := os.Getenv(\"X\")\neval(x)\n")
         (repo / "Jwt.java").write_text(" * Licensed under the Apache License, see http://www.apache.org/licenses/LICENSE-2.0\n")
         self.assertEqual(gap.scan(repo), [])
+
+    def test_the_inventory_says_where_its_lines_are(self):
+        # A long inventory prints its first lines only, so the folders that hold the others must still be named.
+        repo = Path(tempfile.mkdtemp())
+        for name, text in [("app/api/routes.py", '@app.get("/items")\n' * 400), ("deploy/terraform/aws/network.tf", '  cidr_blocks = ["0.0.0.0/0"]\n'),
+                           ("deploy/terraform/aws/iam.tf", '      "Action": "*",\n'), ("serve.py", "import argparse\n")]:
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text)
+        out = run("inventory", str(repo))[1]
+        first = "  route        app/api/routes.py:1 "
+        listed, lines = out.split(first)[0], out[out.index(first):]
+        self.assertIn("unreviewed lines by folder", listed)
+        self.assertRegex(listed, r"(?m)^  deploy/terraform/ +2  infra 2$")
+        self.assertRegex(listed, r"(?m)^  app/api/ +400  route 400$")
+        self.assertRegex(listed, r"(?m)^  \./ +1  cli 1$")
+        self.assertNotIn("network.tf", lines)  # the line itself is past the 300 that are printed
+        run("inventory", str(repo), "--mark", "--path", "deploy", "--status", "boundary")
+        self.assertNotIn("deploy/terraform/", run("inventory", str(repo))[1].split(first)[0])
+        self.assertRegex(run("inventory", str(repo), "--list", "boundary")[1], r"(?m)^  deploy/terraform/ +2  infra 2$")
 
     def test_a_mark_answers_in_one_line(self):
         repo = Path(tempfile.mkdtemp())
@@ -594,6 +770,271 @@ class Design(unittest.TestCase):
                                                 "--old", "    if user != 'owner':", "--new", "    if False:", *command)[1])
         self.assertIn("no row I9", run("probe", str(self.repo), "I9", "--copy", str(copy), "--file", "src/app.py",
                                        "--old", "    if user != 'owner':", "--new", "    if False:", *command)[1])
+
+
+POLICY = """
+## Access policy
+
+Status: PROPOSED
+
+| ID | Route | Resource | Action | anonymous | member | Enforced at |
+| --- | --- | --- | --- | --- | --- | --- |
+| P1 | GET /records/{id} | record | read | deny | allow if owner | src/app.py:2-3 |
+| P2 | DELETE /records/{id} | record | delete | deny | allow if owner | no check found |
+"""
+
+GAPS = """# Gaps
+
+Summary above the entries.
+
+## 1. Records can be deleted by anyone signed in: high
+
+- design:A3.1 is missing. <img src=x onerror=alert(1)>
+- I3 is broken.
+
+## 2. No limit on attempts: low
+
+Risk: low. The fix is in `src/app.py`.
+
+## Check outside the code
+
+- Hosting: TLS.
+
+## Not covered
+
+Dependencies.
+"""
+
+
+class Report(unittest.TestCase):
+    """gap.py report: one self-contained HTML page made from the security folder, written outside it."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        (self.repo / "src").mkdir()
+        (self.repo / "src/__init__.py").write_text("")
+        (self.repo / "src/app.py").write_text(APP)
+        run("init", str(self.repo), "--select", "design:1")
+        run("files", str(self.repo), "--mark", ".", "--status", "read")
+        run("inventory", str(self.repo))
+        rows = Path(tempfile.mkdtemp()) / "rows.csv"
+        with rows.open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["id", "status", "evidence", "notes"])
+            w.writerow(["design", "not-applicable", "", "Fixture."])
+            w.writerow(["design:A3.1", "missing", "", "No owner check on delete. <script>alert(1)</script>"])
+            w.writerow(["design:A2.1", "met", "src/app.py:2-3", "Owner check."])
+        self.assertEqual(run("set", str(self.repo), "--from", str(rows))[0], 0)
+        (self.repo / "security/profile.md").write_text("# Profile\n\n## Product\n\nA fixture.\n" + POLICY + INVARIANTS.replace(
+            "| not probed: no tests yet | holds |\n| I2",
+            "| no test fails without src/app.py:7 (2026-11-23): python -m unittest | holds |\n| I2"))
+        (self.repo / "security/gaps.md").write_text(GAPS)
+        self.out = Path(tempfile.mkdtemp()) / "report.html"
+
+    def report(self):
+        before = sorted(p.name for p in (self.repo / "security").iterdir())
+        code, out = run("report", str(self.repo), "--out", str(self.out))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(p.name for p in (self.repo / "security").iterdir()), before)  # nothing new in security/
+        return self.out.read_text()
+
+    def data(self, html):
+        m = re.search(r'<script type="application/json" id="report-data">(.*?)</script>', html, re.S)
+        return json.loads(m[1])
+
+    def test_one_page_that_loads_nothing_from_elsewhere(self):
+        html = self.report()
+        self.assertIn('http-equiv="Content-Security-Policy"', html)
+        self.assertIn("default-src 'none'", html)
+        self.assertNotRegex(html, r'(src|href)\s*=\s*"(https?:)?//')
+        self.assertNotRegex(html, r"<link\b|<script[^>]*\bsrc=")
+
+    def test_text_from_the_repository_is_escaped(self):
+        html = self.report()
+        self.assertNotIn("<script>alert(1)", html)
+        self.assertNotIn("<img src=x", html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertNotIn("</script><", self.data_block(html))
+
+    def data_block(self, html):
+        return re.search(r'id="report-data">(.*?)</script>', html, re.S)[1]
+
+    def test_totals_match_the_requirements(self):
+        data = self.data(self.report())
+        with (self.repo / "security/requirements.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        for status in ("met", "missing", "not-applicable"):
+            self.assertEqual(data["totals"][status], sum(r["status"] == status for r in rows), status)
+        self.assertEqual(sum(data["totals"].values()), len(rows))
+
+    def test_applied_controls_show_their_evidence_and_the_requirement_text(self):
+        html = self.report()
+        row = re.search(r'<tr[^>]*id="req-design-A2\.1".*?</tr>', html, re.S)[0]
+        self.assertIn('data-status="met"', row)
+        self.assertIn("src/app.py:2-3", row)
+        text = json.loads((SKILL / "catalogs/design.json").read_text())
+        wording = next(r["text"] for r in text["requirements"] if r["id"] == "A2.1")
+        self.assertIn(wording[:40].replace("&", "&amp;").replace("<", "&lt;"), row)
+
+    def test_invariants_and_controls_no_test_notices(self):
+        data = self.data(self.report())
+        self.assertEqual(data["invariants"], {"holds": 2, "partial": 0, "broken": 1, "unverifiable": 0})
+        self.assertEqual(data["probes"], {"noticed": 0, "unnoticed": 1, "not probed": 2})
+
+    def test_gaps_are_ranked_by_risk_and_link_their_ids(self):
+        html = self.report()
+        data = self.data(html)
+        self.assertEqual(data["gaps"], {"high": 1, "medium": 0, "low": 1, "unrated": 0})
+        self.assertIn('href="#req-design-A3.1"', html)
+        self.assertIn('href="#inv-I3"', html)
+
+    def test_the_access_policy_marks_rows_without_a_check(self):
+        html = self.report()
+        row = re.search(r'<tr[^>]*id="policy-P2".*?</tr>', html, re.S)[0]
+        self.assertIn("no check found", row)
+        self.assertIn('class="badge critical"', row)
+
+    def test_the_gate_result_is_on_the_page(self):
+        html = self.report()
+        self.assertTrue(self.data(html)["gate"]["passes"], self.data(html)["gate"])
+        self.assertIn("check --complete passes", html)
+        (self.repo / "src/extra.py").write_text("x = 1\n")  # a file the ledger does not list yet
+        html = self.report()
+        self.assertFalse(self.data(html)["gate"]["passes"])
+        self.assertTrue(any("files.csv does not list" in p for p in self.data(html)["gate"]["problems"]))
+        self.assertIn("does not pass", html)
+
+    def test_without_out_it_writes_to_the_temporary_folder(self):
+        code, out = run("report", str(self.repo))
+        self.assertEqual(code, 0, out)
+        path = Path(out.strip().splitlines()[-1].split(" ", 1)[1])
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()))
+        self.assertFalse(path.resolve().is_relative_to(self.repo.resolve()))
+
+
+QUESTION = "Does the gateway refuse a delete from anyone but the record's owner?"
+
+
+class Verification(unittest.TestCase):
+    """Questions only someone outside the code can answer, the answers and where they came from (security/questions.csv)."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        (self.repo / "src").mkdir()
+        (self.repo / "src/__init__.py").write_text("")
+        (self.repo / "src/app.py").write_text(APP)
+        run("init", str(self.repo), "--select", "design:1")
+        run("files", str(self.repo), "--mark", ".", "--status", "read")
+        run("inventory", str(self.repo))
+        rows = Path(tempfile.mkdtemp()) / "rows.csv"
+        with rows.open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["id", "status", "evidence", "notes"])
+            w.writerow(["design", "not-applicable", "", "Fixture."])
+            w.writerow(["design:A2.1", "partial", "src/app.py:2-3", "Reads check the owner; deletes rely on the gateway."])
+            w.writerow(["design:A3.1", "unverifiable", "", "Enforced by the gateway, not in this repository."])
+        self.assertEqual(run("set", str(self.repo), "--from", str(rows))[0], 0)
+        (self.repo / "security/profile.md").write_text("# Profile\n")
+        (self.repo / "security/gaps.md").write_text(
+            "# Gaps\n\n## 1. Deletes rely on the gateway: medium\n\n- design:A2.1\n\n## Check outside the code\n\n- design:A3.1\n")
+
+    def ask(self, *keys, question=QUESTION):
+        return run("ask", str(self.repo), *keys, "--question", question, "--owner", "platform team", "--environment", "production")
+
+    def questions(self):
+        with (self.repo / "security/questions.csv").open() as f:
+            return list(csv.DictReader(f))
+
+    def page(self):
+        out = Path(tempfile.mkdtemp()) / "report.html"
+        self.assertEqual(run("report", str(self.repo), "--out", str(out))[0], 0)
+        html = out.read_text()
+        return html, json.loads(re.search(r'id="report-data">(.*?)</script>', html, re.S)[1])
+
+    def test_one_question_serves_every_row_that_shares_its_answer(self):
+        self.assertEqual(self.ask("design:A2.1")[0], 0)
+        code, out = self.ask("design:A3.1")
+        self.assertEqual(code, 0, out)
+        (q,) = self.questions()
+        self.assertEqual((q["id"], q["requirements"], q["owner"], q["environment"]), ("Q1", "design:A2.1 design:A3.1", "platform team", "production"))
+        self.assertNotEqual(self.ask("design:Z9.9", question="Something else?")[0], 0)
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_an_answer_keeps_who_when_and_on_what_basis(self):
+        self.ask("design:A2.1", "design:A3.1")
+        code, out = run("answer", str(self.repo), "Q1", "--answer", "no", "--by", "Dana, platform team", "--basis", "owner",
+                        "--note", "Only GET is filtered at the gateway.")
+        self.assertEqual(code, 0, out)
+        (q,) = self.questions()
+        self.assertEqual((q["answer"], q["basis"], q["answered_by"]), ("no", "owner", "Dana, platform team"))
+        self.assertEqual(q["answered_at"], datetime.date.today().isoformat())
+        self.assertTrue(q["answered_for"])
+        code, out = run("questions", str(self.repo))
+        self.assertIn("Q1", out)
+        self.assertIn("answered no", out)
+        self.assertIn("design:A2.1", out)
+        with self.assertRaises(SystemExit):
+            run("answer", str(self.repo), "Q1", "--answer", "probably", "--by", "Dana", "--basis", "owner")
+
+    def test_complete_needs_a_question_for_every_unverifiable_row(self):
+        out = run("check", str(self.repo), "--complete")[1]
+        self.assertIn("design:A3.1: unverifiable, but no question in security/questions.csv", out)
+        self.ask("design:A3.1")
+        out = run("check", str(self.repo), "--complete")[1]
+        self.assertNotIn("no question in security/questions.csv", out)
+        self.assertEqual(run("check", str(self.repo), "--complete")[0], 0, out)
+
+    def test_answers_exported_from_the_page_come_back_in(self):
+        self.ask("design:A2.1", "design:A3.1")
+        self.ask("design:A2.1", question="Which team owns the gateway configuration?")
+        _, data = self.page()
+        digest = {q["id"]: q["digest"] for q in data["question_list"]}
+        export = Path(tempfile.mkdtemp()) / "answers.json"
+        answers = [{"id": "Q1", "digest": digest["Q1"], "answer": "yes", "note": "Checked the route table.", "by": "Dana", "at": "2026-11-23"},
+                   {"id": "Q2", "digest": "0" * 12, "answer": "yes", "note": "", "by": "Dana", "at": "2026-11-23"}]
+        export.write_text(json.dumps({"format": "security-gap-analysis answers 1", "answers": answers}))
+        code, out = run("answer", str(self.repo), "--from", str(export))
+        self.assertNotEqual(code, 0)
+        self.assertIn("Q2: the question or the code it rests on changed since the page was made", out)
+        self.assertEqual({q["answer"] for q in self.questions()}, {""})  # one bad line writes nothing
+        answers[1]["digest"] = digest["Q2"]
+        export.write_text(json.dumps({"format": "security-gap-analysis answers 1", "answers": answers}))
+        self.assertEqual(run("answer", str(self.repo), "--from", str(export))[0], 0)
+        first = self.questions()[0]
+        self.assertEqual((first["answer"], first["basis"], first["answered_by"], first["answered_at"], first["note"]),
+                         ("yes", "owner", "Dana", "2026-11-23", "Checked the route table."))
+
+    def test_an_answer_is_reviewed_again_when_the_code_it_rests_on_changes(self):
+        self.ask("design:A2.1", "design:A3.1")
+        run("answer", str(self.repo), "Q1", "--answer", "yes", "--by", "Dana", "--basis", "verified", "--note", "Gateway rule seen.")
+        self.assertNotIn("review", run("questions", str(self.repo))[1])
+        self.assertEqual(self.page()[1]["questions"], {"open": 0, "yes": 1, "no": 0, "review": 0})
+        (self.repo / "src/app.py").write_text(APP.replace("'owner'", "'admin'"))
+        self.assertIn("review", run("questions", str(self.repo))[1])
+        self.assertEqual(self.page()[1]["questions"], {"open": 0, "yes": 0, "no": 0, "review": 1})
+
+    def test_the_page_offers_the_owner_workflow(self):
+        self.ask("design:A2.1", "design:A3.1")
+        html, data = self.page()
+        self.assertEqual(data["questions"], {"open": 1, "yes": 0, "no": 0, "review": 0})
+        self.assertEqual(sum(data["totals"].values()), sum(1 for _ in csv.DictReader((self.repo / "security/requirements.csv").open())))
+        self.assertIn('data-filter="verify"', html)
+        row = re.search(r'<tr[^>]*id="req-design-A2\.1".*?</tr>', html, re.S)[0]
+        self.assertIn('data-verify="open"', row)
+        self.assertIn("src/app.py:2-3", row)  # the proven part and the open question in one row
+        self.assertIn(html_escape(QUESTION), row)
+        card = re.search(r'<article[^>]*id="question-Q1".*?</article>', html, re.S)[0]
+        for value in ("yes", "no", "unknown"):
+            self.assertIn(f'name="answer-Q1" value="{value}"', card)
+        self.assertIn("platform team", card)
+        self.assertIn('href="#req-design-A3.1"', card)
+        self.assertIn('id="export-answers"', html)
+
+    def test_a_page_without_questions_still_renders(self):
+        html, data = self.page()
+        self.assertEqual(data["questions"], {"open": 0, "yes": 0, "no": 0, "review": 0})
+        self.assertIn("design:A3.1", html)
 
 
 if __name__ == "__main__":

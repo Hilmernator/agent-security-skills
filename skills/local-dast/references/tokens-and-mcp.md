@@ -25,7 +25,7 @@ Each token the user cannot issue is a coverage gap in the delivery, with the que
 | Is a broken or an expired token refused? | The malformed token; the expired token | 401 |
 | Is a token made for something else refused? | The other client's or audience's token; the ID token | 401 or 403, and `forbid_text` finds no fixture value |
 | Does a token without the scope stop there? | The token without the scope | 403; an MCP server should add `expect_headers` `{"WWW-Authenticate": "insufficient_scope"}` |
-| Does the metadata name the right provider? | `GET` the metadata path with no credential: `/.well-known/oauth-protected-resource` followed by the endpoint's path (`/.well-known/oauth-protected-resource/mcp` for `/mcp`), or without it. Take the one the code serves; when the code is not at hand write both, and the one that answers 404 is no finding when the other passes | 200, and `expect_text` holds the issuer the user named for the test provider |
+| Does the metadata name the right provider? | `GET` the metadata path with no credential: `/.well-known/oauth-protected-resource` followed by the endpoint's path (`/.well-known/oauth-protected-resource/mcp` for `/mcp`), or without it. Write both, and the one that answers 404 is no finding when the other passes | 200, and `expect_text` holds the issuer the user named for the test provider |
 | Does each identity see only its own tools? | `tools/list` for each identity; its own tool in `expect_text` is the control | `forbid_text` finds no tool that belongs to another identity or role |
 | Is a session tied to its identity? | On a server with sessions: a `tools/list` with the owner's `session` and the peer's `Authorization` | 400, 401, 403 or 404, and `forbid_text` finds no tool name |
 | Can one identity use a tool on another's object? | Needs `--allow-writes`: a `tools/call` by the peer on the owner's object, with a tool the user has said is safe to call; the owner's own call is the control | The answer is an error and `forbid_text` finds none of the owner's values |
@@ -58,7 +58,7 @@ Done when the anonymous case, the malformed-token case and each identity's contr
 
 ## What these cases leave out
 
-- A token in the query string. The case would write a token into the plan; read the handler instead.
+- A token in the query string. The case would write a token into the plan; name it as a gap.
 - Whether the gateway hands the caller's token on to the service behind it. That is in the gateway's configuration and the infrastructure code, and belongs to local-security-review.
 - The service behind a gateway. It is another host: a second run, with that host named by the user.
 - The identity provider's own endpoints (hosted sign-in, the token endpoint), when the provider is someone else's service. They belong to the provider; its policy decides what may be tested, and guessing passwords or flooding is never part of this skill. When the app under test is itself the authorization server, its authorize, consent, token and revoke routes are routes of the app like any other: test them with `form` cases, and mint the tokens that must be refused with the app's own code in the disposable copy, again after each fixture reset when the signing key lives with the data.

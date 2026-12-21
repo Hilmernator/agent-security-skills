@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Check prerequisites and combine the existing SAST, SCA and secret runners."""
 
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import copy
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 

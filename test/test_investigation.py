@@ -67,8 +67,11 @@ class RenderTests(unittest.TestCase):
         self.assertIn("Any origin is the shipped default", section)
         self.assertIn("cors", section.lower())
         self.assertIn("cors", text.split("## Fix plan")[1].split("## Decisions")[0].lower())  # still in the fix plan
-        with self.assertRaises(ValueError):  # a dismissed finding cannot hand a decision to the owner
+        with self.assertRaises(ValueError) as refused:  # a dismissed finding cannot hand a decision to the owner
             review.merge(REPORT, [{**DISMISS, "owner_decision": "x"}, CORS, TRAVERSAL], [], HUNTED, PROOFS)
+        # The error names the finding and the field, so a reviewer with dozens of assessments finds it.
+        self.assertIn(DISMISS["ids"][0], str(refused.exception))
+        self.assertIn("owner_decision", str(refused.exception))
         medium = {**DISMISS, "confidence": "medium"}  # grouped dismissals at medium confidence are allowed; low are not
         review.merge(REPORT, [medium, CORS, TRAVERSAL], [], HUNTED, PROOFS)
         with self.assertRaises(ValueError):
@@ -92,6 +95,17 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(any("bandit" in line and "could not be parsed" in line for line in why), why)
         self.assertTrue(any("symbolic link" in line for line in why), why)
         self.assertFalse(any(line.startswith("semgrep") for line in why), why)
+
+    def test_a_gap_repeated_for_many_files_is_one_counted_line(self):
+        # 3,000 unreadable archives made the scan's one-line summary thousands of gaps long; the reviewer could not find the report path.
+        gaps = [{"path": f"vendor/a{n}.zip", "reason": "Archive unreadable, corrupt, encrypted or resource limit reached"} for n in range(3000)]
+        gaps.append({"path": "CLAUDE.md", "reason": "Symlink or special working file not followed"})
+        scan = {"status": "incomplete", "engines": [{"scanner": "secrets", "tool": "gitleaks", "status": "incomplete", "coverage": {"gaps": gaps}}]}
+        why = review.why_incomplete(scan)
+        self.assertEqual(len(why), 1, why)
+        self.assertLess(len(why[0]), 500)
+        self.assertIn("Archive unreadable, corrupt, encrypted or resource limit reached (3000 files: vendor/a0.zip, vendor/a1.zip, vendor/a2.zip, ...)", why[0])
+        self.assertIn("Symlink or special working file not followed (CLAUDE.md)", why[0])
 
     def test_invalid_bulk_and_agent_entries_fail(self):
         for assessments, hunted in (([{**DISMISS, "id": "SAST-0001"}], []), ([{**DISMISS, "ids": []}], []),
@@ -178,6 +192,25 @@ class ProveTests(unittest.TestCase):
         self.assertFalse(json.loads(same.stdout)["proven"])  # it does not, so the second attempt passed
         self.assertEqual(json.loads((self.out / "proofs.json").read_text())["SAST-0003"]["isolation"],
                          "same copy; reset: the test removes state.flag in its teardown")
+
+    def test_one_test_proves_every_id_of_a_group(self):
+        # A group of scanner IDs on one flaw needed the same test run once per ID before the review accepted it as confirmed.
+        report = json.loads((self.out / "report.json").read_text())
+        report["findings"] = [{**report["findings"][0], "id": f"SAST-{n:04}"} for n in (3, 4, 5)]
+        (self.out / "report.json").write_text(json.dumps(report))
+        self.test.write_text("assert False, 'BOUNDARY role changed'\n")
+        base = [sys.executable, str(SCRIPTS / "prove.py"), str(self.out / "report.json")]
+        rest = ["--copy", str(self.copy), "--test", "tests/security/test_role_escalation.py", "--expect", "BOUNDARY role changed",
+                "--", sys.executable, "-I", str(self.test)]
+        done = subprocess.run([*base, "SAST-0003,SAST-0004", *rest], capture_output=True, text=True)
+        self.assertEqual((done.returncode, json.loads(done.stdout)["proven"]), (0, True), done.stderr)
+        proofs = json.loads((self.out / "proofs.json").read_text())
+        self.assertEqual(sorted(proofs), ["SAST-0003", "SAST-0004"])
+        self.assertEqual(len(proofs["SAST-0004"]["runs"]), 2)  # one pair of runs, recorded for both
+        unknown = subprocess.run([*base, "SAST-0005,SAST-0099", *rest], capture_output=True, text=True)
+        self.assertEqual(unknown.returncode, 2)  # a mistyped ID is refused before anything runs
+        self.assertIn("SAST-0099", unknown.stderr)
+        self.assertNotIn("SAST-0005", json.loads((self.out / "proofs.json").read_text()))
 
     def test_parallel_proofs_all_land_in_proofs_json(self):
         # Reviewers ran proofs in parallel and lost results to the read-modify-write of proofs.json.
@@ -316,6 +349,25 @@ class SecretProbeTests(unittest.TestCase):
             in_test = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "secret_probe.py"), "--repo", str(repo), "--file",
                                                  "tests/fixture.py"], capture_output=True, text=True, check=True).stdout)
             self.assertEqual(in_test[0]["hint"], "looks-real-in-test-or-example: check it is not a live credential")
+
+    def test_ids_in_one_argument_are_split_and_unknown_ids_are_refused(self):
+        # zsh does not split an unquoted $ids, so a reviewer's 41 IDs arrived as one argument and the probe printed [].
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "settings.py").write_text('DSN = "postgresql://user:pass@host:5432/app"\nURL = "mysql://username:password@localhost/db"\n')
+            report = repo / "report.json"
+            report.write_text(json.dumps({"target": str(repo), "findings": [
+                {"id": "SECRET-0001", "path": "settings.py", "line": 1}, {"id": "SECRET-0002", "path": "settings.py", "line": 2}]}))
+            probe = [sys.executable, str(SCRIPTS / "secret_probe.py"), str(report)]
+            both = subprocess.run(probe + ["SECRET-0001 SECRET-0002", "--history"], capture_output=True, text=True)
+            self.assertEqual(both.returncode, 0, both.stderr)
+            result = {item["id"]: item for item in json.loads(both.stdout)}
+            self.assertEqual(set(result), {"SECRET-0001", "SECRET-0002"})
+            self.assertEqual({item["hint"] for item in result.values()}, {"placeholder-or-reference"})
+            unknown = subprocess.run(probe + ["SECRET-0001,SECRET-0009"], capture_output=True, text=True)
+            self.assertNotEqual(unknown.returncode, 0)
+            self.assertIn("SECRET-0009", unknown.stderr)
 
     def test_probe_file_accepts_absolute_path_through_a_symlinked_alias(self):
         # macOS: /tmp and /var are links into /private, so the agent's path and the resolved repo differ.

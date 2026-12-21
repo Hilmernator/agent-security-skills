@@ -10,6 +10,9 @@ verdict never stands in for a missing one. local-security-review and local-dast 
   ledger.py record <repo> <report.json> --assessments <file>   output of dast.py and the agent's verdicts
   ledger.py decide <repo> <fingerprint> --status <status> --note <why>   the user's own decision
 """
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import collections
 import csv
@@ -17,9 +20,7 @@ import datetime
 import hashlib
 import json
 import re
-import os
 import subprocess
-import sys
 from pathlib import Path
 
 FIELDS = ["fingerprint", "skill", "rule", "path", "status", "basis", "sha", "first_seen", "last_seen", "note"]
@@ -157,6 +158,8 @@ def dast_items(doc, assessments, repo=None, report=None):
     items = {f["id"]: {"id": f["id"], "key": ("zap", f"zap:{f['alert_ref']}", "", "")} for f in doc["findings"]}
     items.update({c["id"]: {"id": c["id"], "key": ("case", f"case:{c['id']}", "", "")}
                   for c in doc["cases"] if c["state"] == "assertion-failed"})
+    # A secret-shaped value is a candidate by its kind and place, whichever cases carried it.
+    items.update({g["id"]: {"id": g["id"], "key": ("secret", g["id"], "", "")} for g in doc.get("secrets", [])})
     for item in items.values():
         item.update(line=0, status="unreviewed", basis="", sha="", note="")
     if not isinstance(assessments, list):
@@ -170,6 +173,10 @@ def dast_items(doc, assessments, repo=None, report=None):
             sys.exit(f"{a['id']}: needs a disposition in {STATUSES}, a basis in {BASES[:3]} and a note")
         if a["disposition"] == "confirmed":
             reproduction_problem(a, doc, report)
+        if a["disposition"] == "false-positive" and items[a["id"]]["key"][0] == "case" and a["basis"] != "test":
+            # "My test was wrong" needs the evidence a finding needs: another case that shows the failure harmless.
+            sys.exit(f"{a['id']}: a failed case is false-positive only with basis test (a case that shows it harmless, such as the "
+                     "same request done right and refused); with less evidence use needs-review")
         items[a["id"]].update(status=a["disposition"], basis=a["basis"], note=a["note"])
         if "finding" in a or "path" in a:
             label, where = a.get("finding"), a.get("path", "")
