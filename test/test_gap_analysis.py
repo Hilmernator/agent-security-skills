@@ -572,6 +572,25 @@ class Signals(unittest.TestCase):
         (repo / "Jwt.java").write_text(" * Licensed under the Apache License, see http://www.apache.org/licenses/LICENSE-2.0\n")
         self.assertEqual(gap.scan(repo), [])
 
+    def test_the_inventory_says_where_its_lines_are(self):
+        # A long inventory prints its first lines only, so the folders that hold the others must still be named.
+        repo = Path(tempfile.mkdtemp())
+        for name, text in [("app/api/routes.py", '@app.get("/items")\n' * 400), ("deploy/terraform/aws/network.tf", '  cidr_blocks = ["0.0.0.0/0"]\n'),
+                           ("deploy/terraform/aws/iam.tf", '      "Action": "*",\n'), ("serve.py", "import argparse\n")]:
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text(text)
+        out = run("inventory", str(repo))[1]
+        first = "  route        app/api/routes.py:1 "
+        listed, lines = out.split(first)[0], out[out.index(first):]
+        self.assertIn("unreviewed lines by folder", listed)
+        self.assertRegex(listed, r"(?m)^  deploy/terraform/ +2  infra 2$")
+        self.assertRegex(listed, r"(?m)^  app/api/ +400  route 400$")
+        self.assertRegex(listed, r"(?m)^  \./ +1  cli 1$")
+        self.assertNotIn("network.tf", lines)  # the line itself is past the 300 that are printed
+        run("inventory", str(repo), "--mark", "--path", "deploy", "--status", "boundary")
+        self.assertNotIn("deploy/terraform/", run("inventory", str(repo))[1].split(first)[0])
+        self.assertRegex(run("inventory", str(repo), "--list", "boundary")[1], r"(?m)^  deploy/terraform/ +2  infra 2$")
+
     def test_a_mark_answers_in_one_line(self):
         repo = Path(tempfile.mkdtemp())
         (repo / "a.py").write_text("import argparse\nx = eval(y)\n")

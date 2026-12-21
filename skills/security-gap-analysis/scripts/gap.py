@@ -778,6 +778,18 @@ def inventory(args):
     for kind, counts in sorted(tally.items()):
         print(f"{kind:12} " + "  ".join(f"{s} {counts[s]}" for s in INV_STATUSES if s in counts))
     chosen = [r for r in rows if r["status"] == want]
+    # Only the first lines are printed, so say where all of them are: a folder nobody was shown is a folder nobody reads.
+    where = {}
+    for r in chosen:
+        folder = "/".join(r["path"].split("/")[:-1][:2]) + "/" if "/" in r["path"] else "./"
+        where.setdefault(folder, {}).setdefault(r["kind"], 0)
+        where[folder][r["kind"]] += 1
+    if chosen:
+        print(f"{want} lines by folder, two levels deep:")
+    for folder, kinds in sorted(where.items()):
+        top = sorted(kinds.items(), key=lambda item: -item[1])
+        print(f"  {folder:40} {sum(kinds.values()):5}  " + ", ".join(f"{k} {n}" for k, n in top[:4])
+              + (f", +{len(top) - 4} kinds" if len(top) > 4 else ""))
     for r in chosen[:300]:
         print(f'  {r["kind"]:12} {r["path"]}:{r["line"]}  {r["text"]}' + (f'  [{r["notes"]}]' if r["notes"] else ""))
     if len(chosen) > 300:
