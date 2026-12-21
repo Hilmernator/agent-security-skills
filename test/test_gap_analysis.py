@@ -3,7 +3,10 @@ import contextlib
 import shutil
 import csv
 import io
+import datetime
+from html import escape as html_escape
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -767,6 +770,271 @@ class Design(unittest.TestCase):
                                                 "--old", "    if user != 'owner':", "--new", "    if False:", *command)[1])
         self.assertIn("no row I9", run("probe", str(self.repo), "I9", "--copy", str(copy), "--file", "src/app.py",
                                        "--old", "    if user != 'owner':", "--new", "    if False:", *command)[1])
+
+
+POLICY = """
+## Access policy
+
+Status: PROPOSED
+
+| ID | Route | Resource | Action | anonymous | member | Enforced at |
+| --- | --- | --- | --- | --- | --- | --- |
+| P1 | GET /records/{id} | record | read | deny | allow if owner | src/app.py:2-3 |
+| P2 | DELETE /records/{id} | record | delete | deny | allow if owner | no check found |
+"""
+
+GAPS = """# Gaps
+
+Summary above the entries.
+
+## 1. Records can be deleted by anyone signed in: high
+
+- design:A3.1 is missing. <img src=x onerror=alert(1)>
+- I3 is broken.
+
+## 2. No limit on attempts: low
+
+Risk: low. The fix is in `src/app.py`.
+
+## Check outside the code
+
+- Hosting: TLS.
+
+## Not covered
+
+Dependencies.
+"""
+
+
+class Report(unittest.TestCase):
+    """gap.py report: one self-contained HTML page made from the security folder, written outside it."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        (self.repo / "src").mkdir()
+        (self.repo / "src/__init__.py").write_text("")
+        (self.repo / "src/app.py").write_text(APP)
+        run("init", str(self.repo), "--select", "design:1")
+        run("files", str(self.repo), "--mark", ".", "--status", "read")
+        run("inventory", str(self.repo))
+        rows = Path(tempfile.mkdtemp()) / "rows.csv"
+        with rows.open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["id", "status", "evidence", "notes"])
+            w.writerow(["design", "not-applicable", "", "Fixture."])
+            w.writerow(["design:A3.1", "missing", "", "No owner check on delete. <script>alert(1)</script>"])
+            w.writerow(["design:A2.1", "met", "src/app.py:2-3", "Owner check."])
+        self.assertEqual(run("set", str(self.repo), "--from", str(rows))[0], 0)
+        (self.repo / "security/profile.md").write_text("# Profile\n\n## Product\n\nA fixture.\n" + POLICY + INVARIANTS.replace(
+            "| not probed: no tests yet | holds |\n| I2",
+            "| no test fails without src/app.py:7 (2026-11-23): python -m unittest | holds |\n| I2"))
+        (self.repo / "security/gaps.md").write_text(GAPS)
+        self.out = Path(tempfile.mkdtemp()) / "report.html"
+
+    def report(self):
+        before = sorted(p.name for p in (self.repo / "security").iterdir())
+        code, out = run("report", str(self.repo), "--out", str(self.out))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(p.name for p in (self.repo / "security").iterdir()), before)  # nothing new in security/
+        return self.out.read_text()
+
+    def data(self, html):
+        m = re.search(r'<script type="application/json" id="report-data">(.*?)</script>', html, re.S)
+        return json.loads(m[1])
+
+    def test_one_page_that_loads_nothing_from_elsewhere(self):
+        html = self.report()
+        self.assertIn('http-equiv="Content-Security-Policy"', html)
+        self.assertIn("default-src 'none'", html)
+        self.assertNotRegex(html, r'(src|href)\s*=\s*"(https?:)?//')
+        self.assertNotRegex(html, r"<link\b|<script[^>]*\bsrc=")
+
+    def test_text_from_the_repository_is_escaped(self):
+        html = self.report()
+        self.assertNotIn("<script>alert(1)", html)
+        self.assertNotIn("<img src=x", html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertNotIn("</script><", self.data_block(html))
+
+    def data_block(self, html):
+        return re.search(r'id="report-data">(.*?)</script>', html, re.S)[1]
+
+    def test_totals_match_the_requirements(self):
+        data = self.data(self.report())
+        with (self.repo / "security/requirements.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        for status in ("met", "missing", "not-applicable"):
+            self.assertEqual(data["totals"][status], sum(r["status"] == status for r in rows), status)
+        self.assertEqual(sum(data["totals"].values()), len(rows))
+
+    def test_applied_controls_show_their_evidence_and_the_requirement_text(self):
+        html = self.report()
+        row = re.search(r'<tr[^>]*id="req-design-A2\.1".*?</tr>', html, re.S)[0]
+        self.assertIn('data-status="met"', row)
+        self.assertIn("src/app.py:2-3", row)
+        text = json.loads((SKILL / "catalogs/design.json").read_text())
+        wording = next(r["text"] for r in text["requirements"] if r["id"] == "A2.1")
+        self.assertIn(wording[:40].replace("&", "&amp;").replace("<", "&lt;"), row)
+
+    def test_invariants_and_controls_no_test_notices(self):
+        data = self.data(self.report())
+        self.assertEqual(data["invariants"], {"holds": 2, "partial": 0, "broken": 1, "unverifiable": 0})
+        self.assertEqual(data["probes"], {"noticed": 0, "unnoticed": 1, "not probed": 2})
+
+    def test_gaps_are_ranked_by_risk_and_link_their_ids(self):
+        html = self.report()
+        data = self.data(html)
+        self.assertEqual(data["gaps"], {"high": 1, "medium": 0, "low": 1, "unrated": 0})
+        self.assertIn('href="#req-design-A3.1"', html)
+        self.assertIn('href="#inv-I3"', html)
+
+    def test_the_access_policy_marks_rows_without_a_check(self):
+        html = self.report()
+        row = re.search(r'<tr[^>]*id="policy-P2".*?</tr>', html, re.S)[0]
+        self.assertIn("no check found", row)
+        self.assertIn('class="badge critical"', row)
+
+    def test_the_gate_result_is_on_the_page(self):
+        html = self.report()
+        self.assertTrue(self.data(html)["gate"]["passes"], self.data(html)["gate"])
+        self.assertIn("check --complete passes", html)
+        (self.repo / "src/extra.py").write_text("x = 1\n")  # a file the ledger does not list yet
+        html = self.report()
+        self.assertFalse(self.data(html)["gate"]["passes"])
+        self.assertTrue(any("files.csv does not list" in p for p in self.data(html)["gate"]["problems"]))
+        self.assertIn("does not pass", html)
+
+    def test_without_out_it_writes_to_the_temporary_folder(self):
+        code, out = run("report", str(self.repo))
+        self.assertEqual(code, 0, out)
+        path = Path(out.strip().splitlines()[-1].split(" ", 1)[1])
+        self.assertTrue(path.is_file())
+        self.assertTrue(path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()))
+        self.assertFalse(path.resolve().is_relative_to(self.repo.resolve()))
+
+
+QUESTION = "Does the gateway refuse a delete from anyone but the record's owner?"
+
+
+class Verification(unittest.TestCase):
+    """Questions only someone outside the code can answer, the answers and where they came from (security/questions.csv)."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        (self.repo / "src").mkdir()
+        (self.repo / "src/__init__.py").write_text("")
+        (self.repo / "src/app.py").write_text(APP)
+        run("init", str(self.repo), "--select", "design:1")
+        run("files", str(self.repo), "--mark", ".", "--status", "read")
+        run("inventory", str(self.repo))
+        rows = Path(tempfile.mkdtemp()) / "rows.csv"
+        with rows.open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["id", "status", "evidence", "notes"])
+            w.writerow(["design", "not-applicable", "", "Fixture."])
+            w.writerow(["design:A2.1", "partial", "src/app.py:2-3", "Reads check the owner; deletes rely on the gateway."])
+            w.writerow(["design:A3.1", "unverifiable", "", "Enforced by the gateway, not in this repository."])
+        self.assertEqual(run("set", str(self.repo), "--from", str(rows))[0], 0)
+        (self.repo / "security/profile.md").write_text("# Profile\n")
+        (self.repo / "security/gaps.md").write_text(
+            "# Gaps\n\n## 1. Deletes rely on the gateway: medium\n\n- design:A2.1\n\n## Check outside the code\n\n- design:A3.1\n")
+
+    def ask(self, *keys, question=QUESTION):
+        return run("ask", str(self.repo), *keys, "--question", question, "--owner", "platform team", "--environment", "production")
+
+    def questions(self):
+        with (self.repo / "security/questions.csv").open() as f:
+            return list(csv.DictReader(f))
+
+    def page(self):
+        out = Path(tempfile.mkdtemp()) / "report.html"
+        self.assertEqual(run("report", str(self.repo), "--out", str(out))[0], 0)
+        html = out.read_text()
+        return html, json.loads(re.search(r'id="report-data">(.*?)</script>', html, re.S)[1])
+
+    def test_one_question_serves_every_row_that_shares_its_answer(self):
+        self.assertEqual(self.ask("design:A2.1")[0], 0)
+        code, out = self.ask("design:A3.1")
+        self.assertEqual(code, 0, out)
+        (q,) = self.questions()
+        self.assertEqual((q["id"], q["requirements"], q["owner"], q["environment"]), ("Q1", "design:A2.1 design:A3.1", "platform team", "production"))
+        self.assertNotEqual(self.ask("design:Z9.9", question="Something else?")[0], 0)
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_an_answer_keeps_who_when_and_on_what_basis(self):
+        self.ask("design:A2.1", "design:A3.1")
+        code, out = run("answer", str(self.repo), "Q1", "--answer", "no", "--by", "Dana, platform team", "--basis", "owner",
+                        "--note", "Only GET is filtered at the gateway.")
+        self.assertEqual(code, 0, out)
+        (q,) = self.questions()
+        self.assertEqual((q["answer"], q["basis"], q["answered_by"]), ("no", "owner", "Dana, platform team"))
+        self.assertEqual(q["answered_at"], datetime.date.today().isoformat())
+        self.assertTrue(q["answered_for"])
+        code, out = run("questions", str(self.repo))
+        self.assertIn("Q1", out)
+        self.assertIn("answered no", out)
+        self.assertIn("design:A2.1", out)
+        with self.assertRaises(SystemExit):
+            run("answer", str(self.repo), "Q1", "--answer", "probably", "--by", "Dana", "--basis", "owner")
+
+    def test_complete_needs_a_question_for_every_unverifiable_row(self):
+        out = run("check", str(self.repo), "--complete")[1]
+        self.assertIn("design:A3.1: unverifiable, but no question in security/questions.csv", out)
+        self.ask("design:A3.1")
+        out = run("check", str(self.repo), "--complete")[1]
+        self.assertNotIn("no question in security/questions.csv", out)
+        self.assertEqual(run("check", str(self.repo), "--complete")[0], 0, out)
+
+    def test_answers_exported_from_the_page_come_back_in(self):
+        self.ask("design:A2.1", "design:A3.1")
+        self.ask("design:A2.1", question="Which team owns the gateway configuration?")
+        _, data = self.page()
+        digest = {q["id"]: q["digest"] for q in data["question_list"]}
+        export = Path(tempfile.mkdtemp()) / "answers.json"
+        answers = [{"id": "Q1", "digest": digest["Q1"], "answer": "yes", "note": "Checked the route table.", "by": "Dana", "at": "2026-11-23"},
+                   {"id": "Q2", "digest": "0" * 12, "answer": "yes", "note": "", "by": "Dana", "at": "2026-11-23"}]
+        export.write_text(json.dumps({"format": "security-gap-analysis answers 1", "answers": answers}))
+        code, out = run("answer", str(self.repo), "--from", str(export))
+        self.assertNotEqual(code, 0)
+        self.assertIn("Q2: the question or the code it rests on changed since the page was made", out)
+        self.assertEqual({q["answer"] for q in self.questions()}, {""})  # one bad line writes nothing
+        answers[1]["digest"] = digest["Q2"]
+        export.write_text(json.dumps({"format": "security-gap-analysis answers 1", "answers": answers}))
+        self.assertEqual(run("answer", str(self.repo), "--from", str(export))[0], 0)
+        first = self.questions()[0]
+        self.assertEqual((first["answer"], first["basis"], first["answered_by"], first["answered_at"], first["note"]),
+                         ("yes", "owner", "Dana", "2026-11-23", "Checked the route table."))
+
+    def test_an_answer_is_reviewed_again_when_the_code_it_rests_on_changes(self):
+        self.ask("design:A2.1", "design:A3.1")
+        run("answer", str(self.repo), "Q1", "--answer", "yes", "--by", "Dana", "--basis", "verified", "--note", "Gateway rule seen.")
+        self.assertNotIn("review", run("questions", str(self.repo))[1])
+        self.assertEqual(self.page()[1]["questions"], {"open": 0, "yes": 1, "no": 0, "review": 0})
+        (self.repo / "src/app.py").write_text(APP.replace("'owner'", "'admin'"))
+        self.assertIn("review", run("questions", str(self.repo))[1])
+        self.assertEqual(self.page()[1]["questions"], {"open": 0, "yes": 0, "no": 0, "review": 1})
+
+    def test_the_page_offers_the_owner_workflow(self):
+        self.ask("design:A2.1", "design:A3.1")
+        html, data = self.page()
+        self.assertEqual(data["questions"], {"open": 1, "yes": 0, "no": 0, "review": 0})
+        self.assertEqual(sum(data["totals"].values()), sum(1 for _ in csv.DictReader((self.repo / "security/requirements.csv").open())))
+        self.assertIn('data-filter="verify"', html)
+        row = re.search(r'<tr[^>]*id="req-design-A2\.1".*?</tr>', html, re.S)[0]
+        self.assertIn('data-verify="open"', row)
+        self.assertIn("src/app.py:2-3", row)  # the proven part and the open question in one row
+        self.assertIn(html_escape(QUESTION), row)
+        card = re.search(r'<article[^>]*id="question-Q1".*?</article>', html, re.S)[0]
+        for value in ("yes", "no", "unknown"):
+            self.assertIn(f'name="answer-Q1" value="{value}"', card)
+        self.assertIn("platform team", card)
+        self.assertIn('href="#req-design-A3.1"', card)
+        self.assertIn('id="export-answers"', html)
+
+    def test_a_page_without_questions_still_renders(self):
+        html, data = self.page()
+        self.assertEqual(data["questions"], {"open": 0, "yes": 0, "no": 0, "review": 0})
+        self.assertIn("design:A3.1", html)
 
 
 if __name__ == "__main__":
