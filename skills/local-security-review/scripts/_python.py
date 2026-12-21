@@ -32,10 +32,14 @@ def _uv_find():
     return path if out.returncode == 0 and path and _version(path) >= MINIMUM else None
 
 
+def _isolated():
+    return bool(sys.flags.isolated)
+
+
 def ensure(argv=None):
     if tuple(sys.version_info[:2]) >= MINIMUM:
         return
     argv = list(sys.argv if argv is None else argv)
     found = next((path for path in map(shutil.which, NAMES) if path and _version(path) >= MINIMUM), None) or _uv_find()
     if found:
-        os.execv(found, [found, *argv])
+        os.execv(found, [found, *(['-I'] if _isolated() else []), *argv])  # sys.argv does not carry the interpreter's own flags

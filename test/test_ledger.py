@@ -156,6 +156,17 @@ class Ledger(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.dast(bad)
 
+    def test_a_failed_case_is_dismissed_only_by_a_case_that_shows_it_harmless(self):
+        # A run called a visitor's accepted upload "400 refusal: no CSRF token" on an assumption; the flaw was real.
+        for basis in ("assumed", "code"):
+            with self.assertRaises(SystemExit):
+                self.dast([{"id": "peer-cannot-read", "disposition": "false-positive", "basis": basis, "note": "My test was wrong."}])
+        self.assertIn("peer-cannot-read", self.dast([{"id": "peer-cannot-read", "disposition": "needs-review", "basis": "assumed",
+                                                      "note": "Refused with 400; not asked again with the form token."}]))
+        self.dast([{"id": "peer-cannot-read", "disposition": "false-positive", "basis": "test",
+                    "note": "Sent again with the form token, the peer is refused."}])
+        self.assertEqual([(r["status"], r["basis"]) for r in self.rows() if r["rule"] == "case:peer-cannot-read"], [("false-positive", "test")])
+
     def test_confirmed_needs_a_test_basis_and_a_reproduction_that_failed_the_same_case(self):
         # The ledger used to accept `confirmed` with basis `assumed`, and with no second run at all.
         confirmed = {"id": "peer-cannot-read", "disposition": "confirmed", "basis": "test", "note": "The peer read the owner's document.",
@@ -192,6 +203,20 @@ class Ledger(unittest.TestCase):
             (self.out / "assessments.json").write_text(json.dumps([verdicts[0], bad, verdicts[2]]))
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 run("record", self.repo, self.out / "report.json", "--assessments", self.out / "assessments.json")
+
+    def test_a_secret_shown_on_every_page_is_one_candidate_that_wants_a_verdict(self):
+        # A run saw credentials in a URL on every page, for every identity, and filtered them out as noise; the leak was real.
+        secret = "secret:credentials-in-url:settings.sources[].url@postgres://db.internal"
+        report = {"cases": [{"id": f"page-{n}", "state": "pass"} for n in range(3)], "zap": {"status": "complete"}, "findings": [],
+                  "secrets": [{"id": secret, "kind": "credentials-in-url", "seen_by": ["anonymous", "bob"], "cases": 3, "first": "page-0"}]}
+        (self.out / "report.json").write_text(json.dumps(report))
+        (self.out / "assessments.json").write_text(json.dumps([]))
+        out = run("record", self.repo, self.out / "report.json", "--assessments", self.out / "assessments.json")[1]
+        self.assertIn("1 unreviewed, not recorded", out)
+        (self.out / "assessments.json").write_text(json.dumps([{"id": secret, "disposition": "likely", "basis": "assumed",
+                                                                "note": "A visitor's boot data holds the database URL with its password."}]))
+        run("record", self.repo, self.out / "report.json", "--assessments", self.out / "assessments.json")
+        self.assertEqual([(r["rule"], r["status"]) for r in self.rows()], [(secret, "likely")])
 
     def test_the_ledger_is_ignored_by_git_unless_it_is_tracked(self):
         def git(*args):

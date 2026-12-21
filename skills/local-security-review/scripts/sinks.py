@@ -10,11 +10,12 @@ reviews were at places like these where no scanner fired, because the address or
 setting. This list is the hunt's checklist for those classes: each place gets a line in context.md saying who controls
 the address, size or markup and what guards it. Test code, vendored code and minified bundles are left out.
 """
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import collections
-import os
 import re
-import sys
 from pathlib import Path
 
 KINDS = {

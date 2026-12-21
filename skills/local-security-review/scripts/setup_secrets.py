@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Install checksum-pinned Gitleaks outside repositories and verify redacted scanning."""
 
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import platform
 import secrets

@@ -93,6 +93,17 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(any("symbolic link" in line for line in why), why)
         self.assertFalse(any(line.startswith("semgrep") for line in why), why)
 
+    def test_a_gap_repeated_for_many_files_is_one_counted_line(self):
+        # 3,000 unreadable archives made the scan's one-line summary thousands of gaps long; the reviewer could not find the report path.
+        gaps = [{"path": f"vendor/a{n}.zip", "reason": "Archive unreadable, corrupt, encrypted or resource limit reached"} for n in range(3000)]
+        gaps.append({"path": "CLAUDE.md", "reason": "Symlink or special working file not followed"})
+        scan = {"status": "incomplete", "engines": [{"scanner": "secrets", "tool": "gitleaks", "status": "incomplete", "coverage": {"gaps": gaps}}]}
+        why = review.why_incomplete(scan)
+        self.assertEqual(len(why), 1, why)
+        self.assertLess(len(why[0]), 500)
+        self.assertIn("Archive unreadable, corrupt, encrypted or resource limit reached (3000 files: vendor/a0.zip, vendor/a1.zip, vendor/a2.zip, ...)", why[0])
+        self.assertIn("Symlink or special working file not followed (CLAUDE.md)", why[0])
+
     def test_invalid_bulk_and_agent_entries_fail(self):
         for assessments, hunted in (([{**DISMISS, "id": "SAST-0001"}], []), ([{**DISMISS, "ids": []}], []),
                                     ([DISMISS, {**CORS, "id": "SAST-0001"}], []),
@@ -178,6 +189,25 @@ class ProveTests(unittest.TestCase):
         self.assertFalse(json.loads(same.stdout)["proven"])  # it does not, so the second attempt passed
         self.assertEqual(json.loads((self.out / "proofs.json").read_text())["SAST-0003"]["isolation"],
                          "same copy; reset: the test removes state.flag in its teardown")
+
+    def test_one_test_proves_every_id_of_a_group(self):
+        # A group of scanner IDs on one flaw needed the same test run once per ID before the review accepted it as confirmed.
+        report = json.loads((self.out / "report.json").read_text())
+        report["findings"] = [{**report["findings"][0], "id": f"SAST-{n:04}"} for n in (3, 4, 5)]
+        (self.out / "report.json").write_text(json.dumps(report))
+        self.test.write_text("assert False, 'BOUNDARY role changed'\n")
+        base = [sys.executable, str(SCRIPTS / "prove.py"), str(self.out / "report.json")]
+        rest = ["--copy", str(self.copy), "--test", "tests/security/test_role_escalation.py", "--expect", "BOUNDARY role changed",
+                "--", sys.executable, "-I", str(self.test)]
+        done = subprocess.run([*base, "SAST-0003,SAST-0004", *rest], capture_output=True, text=True)
+        self.assertEqual((done.returncode, json.loads(done.stdout)["proven"]), (0, True), done.stderr)
+        proofs = json.loads((self.out / "proofs.json").read_text())
+        self.assertEqual(sorted(proofs), ["SAST-0003", "SAST-0004"])
+        self.assertEqual(len(proofs["SAST-0004"]["runs"]), 2)  # one pair of runs, recorded for both
+        unknown = subprocess.run([*base, "SAST-0005,SAST-0099", *rest], capture_output=True, text=True)
+        self.assertEqual(unknown.returncode, 2)  # a mistyped ID is refused before anything runs
+        self.assertIn("SAST-0099", unknown.stderr)
+        self.assertNotIn("SAST-0005", json.loads((self.out / "proofs.json").read_text()))
 
     def test_parallel_proofs_all_land_in_proofs_json(self):
         # Reviewers ran proofs in parallel and lost results to the read-modify-write of proofs.json.

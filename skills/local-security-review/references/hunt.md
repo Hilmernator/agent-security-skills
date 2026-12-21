@@ -4,6 +4,8 @@ Scanners match patterns in one file. Real incidents usually come from missing au
 
 ## Walk each reachable entrypoint
 
+Start from the check table (`checks.txt` in the report folder, written by `checks.py`; run it on your folders if you were given none). It has one line for each function and route registration with the access checks named in it. In your part of it, walk first the lines with fewer checks than their siblings have: each ends as a finding or with the line where that handler's own request is checked.
+
 For each route, handler, server action, RPC method, queue consumer, CLI command, file importer, webhook, IPC channel and workflow trigger on the list, ask:
 
 - **Who may call it, and is that enforced?** Missing authentication; authorization checked in the UI but not the handler; object IDs from the request used without an ownership check (IDOR); tenant ID taken from the client; admin routes reachable by normal users; a write that copies the request's fields onto the record, so the caller sets one it may not (a role, an owner, an admin flag, a price). Compare the handlers of one object with each other: when delete asks for the owner and update only for the organisation, record the weaker one as `needs-review` with the question for the user. Only the user can say it is intended.

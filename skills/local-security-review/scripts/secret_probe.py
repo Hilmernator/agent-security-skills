@@ -5,10 +5,12 @@ The matched line is read locally; only booleans, sizes and buckets are printed, 
 agent can separate placeholders and env references from real committed credentials.
 """
 
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import re
 import subprocess

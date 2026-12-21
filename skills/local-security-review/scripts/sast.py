@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Run Semgrep plus language-specific scanners, retaining all candidates."""
 
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script's folder off the import path
 import argparse
 import copy
 from datetime import datetime, timezone
 import json
 import re
-import os
 from pathlib import Path
 import shutil
 import subprocess
