@@ -13,7 +13,7 @@ Choose from the profile, not from the repository's language or framework.
 | Is a native or cross-platform mobile app | `masvs` for the app; `asvs` as well when its backend is in the repository |
 | Anything with more than one kind of caller, more than one tenant, or a component it does not control | `design` at the same level as `asvs`: 34 security design requirements written for this skill, one chapter per architectural tactic of CWE-1008, each applying a design principle of NIST SP 800-53 SA-8. It asks how controls compose (tenant isolation of every store and key, identity binding of every credential, the authority of model output) and whether each control has a test. |
 | Has a workflow, a release script, a Dockerfile or an install script | `cicd` at the same level as `asvs`; see Build and release below |
-| Declares infrastructure: Terraform or OpenTofu, CloudFormation, SAM or CDK, Bicep or ARM templates, Pulumi, Kubernetes manifests, Helm charts or Kustomize | `cloud` at the same level as `asvs`; see Infrastructure below |
+| Declares infrastructure: Terraform or OpenTofu, CloudFormation, SAM or CDK, Bicep or ARM templates, Pulumi, Kubernetes manifests, Helm charts or Kustomize, or a Compose file the product is deployed with | `cloud` at the same level as `asvs`; see Infrastructure below |
 | Is built with AI coding agents in CI, or ships an AI review bot | `aisvs-ac` (AISVS Appendix C), only when the user asks. It is mostly process, so many rows become `unverifiable`. |
 
 The bundled catalogs are the full text of ASVS 5.0.0, AISVS 1.01 (with Appendix C as `aisvs-ac`) and MASVS 2.1.0, and `cicd`, `cloud` and `design`, written for this skill. MASVS 2 assigns no levels, so every MASVS control is selected at any level. The pinned revisions are in each catalog file.
@@ -30,6 +30,8 @@ A repository that declares infrastructure decides who can reach what before any 
 
 Two things decide most rows. First, what the repository defines and what it relies on: an audit trail that is absent from a repository which sets up its own account is `missing`; absent from one that deploys into an account somebody else set up, it is `unverifiable` and goes under Check outside the code. Write the profile's Infrastructure section, with its Relies on list, before assessing. Second, requirements for something that must exist are not found by reading the resources that are there: for each, search for the resource that would provide it.
 
+A Compose file counts when it is how the product is deployed or how its users are told to run it: its published ports are network exposure (N4), its services are containers (N9) and their environment is where secrets end up (N6). One that only starts a developer's dependencies does not select `cloud`; mark its `infra` lines `internal` with that reason. A template that infrastructure code fills in (`.tftpl`, `.tpl`: a boot script, a policy document) is infrastructure code too. A script handed to a machine at boot runs with that machine's identity, so read it together with the resource that hands it over.
+
 Read every `infra` line of the inventory. `cloud` meets `cicd` at the pipeline's cloud credentials (C6.2, N2.4, N11.2) and ASVS at secrets and configuration (V13): assess each row where it stands and cite the other's ID in the notes.
 
 | Chapter | Applies when |
@@ -42,7 +44,7 @@ Read every `infra` line of the inventory. `cloud` meets `cicd` at the pipeline's
 | N6 Secrets | Always |
 | N7 Logging and detection | Always: no logging in the code is a gap or `unverifiable`, never a reason to rule the chapter out |
 | N8 Backup and recovery | It declares anything that holds state |
-| N9 Machines and containers | It declares virtual machines, container tasks, pods, functions or node groups |
+| N9 Machines and containers | It declares virtual machines, container tasks, pods, Compose services, functions or node groups |
 | N10 Clusters | It declares a Kubernetes cluster or objects that run in one |
 | N11 Infrastructure code and its changes | Always |
 

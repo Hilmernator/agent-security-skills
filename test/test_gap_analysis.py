@@ -395,11 +395,14 @@ class Coverage(unittest.TestCase):
 
 
 class Signals(unittest.TestCase):
-    def kinds(self, name, text):
+    def repo(self, name, text):
         repo = Path(tempfile.mkdtemp())
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
-        return {h["kind"] for h in gap.scan(repo)}
+        return repo
+
+    def kinds(self, name, text):
+        return {h["kind"] for h in gap.scan(self.repo(name, text))}
 
     def test_entry_points_beyond_http_servers_are_found(self):
         for name, line, kind in [
@@ -487,6 +490,77 @@ class Signals(unittest.TestCase):
             ("web/owners.vue", "const { store: allUsers } = useUserStore();"),
             (".github/workflows/ci.yml", '      - "*"'),
             ("docs/notes.md", "Open 0.0.0.0/0 only for the load balancer."),
+            ("web/admin/Users.vue", '      <v-select v-model="picked" :items="allUsers" />'),
+            ("web/List.svelte", '<Picker items="allUsers" />'),
+            ("web/users.html", '<user-list source="allUsers"></user-list>'),
+        ]:
+            self.assertNotIn("infra", self.kinds(name, line + "\n"), line)
+
+    def test_a_compose_file_that_publishes_a_port_or_shares_the_host_is_found(self):
+        for lines in [
+            '    ports:\n      - "5432:5432"',
+            "    ports:\n      - 8080:80",
+            "    ports:\n    - 8080:80",
+            '    ports:\n      # the admin page\n      - "127.0.0.1:8001:8001"',
+            '    ports:\n      - "[::1]:6001:6001"',
+            '    ports:\n      - "${WEB_PORT:-8080}:80"',
+            '    ports:\n      - "6060:6060/udp"',
+            '    ports: &web-ports\n      - "9090-9091:8080-8081"  # metrics',
+            '    ports: ["8080:80", "8443:443"]',
+            "    ports:\n      - target: 443\n        published: 8443",
+            "    network_mode: host",
+            '    pid: "host"',
+            "    ipc: host",
+            "    cap_add:",
+            "    security_opt:\n      - seccomp:unconfined",
+            "    volumes:\n      - /:/host:ro",
+        ]:
+            self.assertIn("infra", self.kinds("deploy/stack.prod.yaml", "services:\n  web:\n" + lines + "\n"), lines)
+
+    def test_compose_lookalikes_are_left_out(self):
+        for lines in [
+            '    entrypoint:\n      - "chown"\n      - "10001:10001"',  # an argument, not a port
+            '    ports:\n      - "8080:80"\n    command:\n      - "22:30"',
+            "    expose:\n      - \"8080\"",
+            "    volumes:\n      - ./data:/var/lib/app",
+            "    extra_hosts:\n      - \"db.internal:10.0.0.5\"",
+            "    pid: \"service:db\"",
+            "    network_mode: bridge",
+            "    user: \"1000:1000\"",
+        ]:
+            hits = [h for h in gap.scan(self.repo("deploy/compose.yaml", "services:\n  web:\n" + lines + "\n")) if h["kind"] == "infra"]
+            self.assertEqual([h["text"] for h in hits], ['- "8080:80"'] if "8080:80" in lines else [], lines)
+        self.assertNotIn("infra", self.kinds("k8s/app.yaml", "    ports:\n      - containerPort: 8080\n        name: http\n"))
+        self.assertNotIn("infra", self.kinds("content/posts.yaml", "- title: Hello\n  published: true\n"))
+        self.assertNotIn("infra", self.kinds("src/clock.py", "ports:\n  - 8080:80\n"))
+
+    def test_a_template_of_infrastructure_code_is_scanned_like_the_code_that_fills_it(self):
+        for name, line, kind in [
+            ("deploy/user-data.sh.tftpl", "ROLE=$(curl -s http://169.254.169.254/latest/meta-data/iam/security-credentials/)", "infra"),
+            ("deploy/user-data.sh.tftpl", "curl -fsSL https://get.example.com/install.sh | sh", "pipeline"),
+            ("deploy/user-data.sh.tftpl", 'export DATABASE_PASSWORD="${db_password}"', "auth"),
+            ("deploy/policy.json.tftpl", '      "Action": "*",', "infra"),
+            ("deploy/policy.json.tpl", '      "Resource": "*"', "infra"),
+        ]:
+            self.assertIn(kind, self.kinds(name, line + "\n"), line)
+
+    def test_the_line_that_hands_a_machine_its_boot_script_is_found(self):
+        for name, line in [
+            ("deploy/compute.tf", '  user_data = templatefile("${path.module}/user-data.sh.tftpl", { bucket = var.bucket })'),
+            ("deploy/compute.tf", "  user_data_base64 = data.cloudinit_config.boot.rendered"),
+            ("deploy/vm.tf", "  custom_data = base64encode(local.cloud_init)"),
+            ("deploy/gce.tf", '  metadata_startup_script = file("startup.sh")'),
+            ("deploy/gce.tf", "    startup-script = local.boot"),
+            ("template.yaml", "      UserData:"),
+            ("deploy/compute.tf", '  provisioner "remote-exec" {'),
+            ("deploy/main.bicep", "      customData: base64(cloudInit)"),
+            ("lib/stack.ts", "    const boot = ec2.UserData.forLinux();"),
+            ("stack/app.py", "        boot = ec2.UserData.for_linux()"),
+        ]:
+            self.assertIn("infra", self.kinds(name, line + "\n"), line)
+        for name, line in [
+            ("src/profile.py", "user_data = load(user_id)"),
+            ("config/app.yaml", "user_data_dir: /var/lib/app"),
         ]:
             self.assertNotIn("infra", self.kinds(name, line + "\n"), line)
 
