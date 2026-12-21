@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """List the places a hunt must decide on one by one: where the server connects to an address, unpacks or decodes
 something it was sent, sends a file back, writes raw HTML, starts a command, reads a body whole, exposes a debug surface,
-or reads a security setting's default.
+raises its own authority, or reads a security setting's default.
 
   sinks.py <repository-root> [--kind KIND] [--all] [--places N]
 
@@ -36,7 +36,8 @@ KINDS = {
         r"\bzlib\.decompress", r"\bbz2\.(open|decompress)", r"\blzma\.(open|decompress)", r"\bpy7zr\b", r"\bshutil\.unpack_archive\(",
         r"\bImage\.open\(", r"\bjson\.loads?\(\s*(request|await|body|data)", r"\byaml\.(load|safe_load)\(",
         r"\bAdmZip\b", r"\bunzipper\b", r"\btar\.(x|extract)\(", r"\bzlib\.(gunzip|inflate)", r"\bzip\.(OpenReader|NewReader)\(",
-        r"\bgzip\.NewReader\(", r"\bflate2::", r"\bzip::ZipArchive\b",
+        r"\bgzip\.NewReader\(", r"\bflate2::", r"\bzip::ZipArchive\b", r"\btar::Archive\b", r"\b(zstd|brotli|lz4_flex|xz2)::",
+        r"\bimage::(open|load_from_memory|ImageReader)\b", r"\b(bincode|rmp_serde|ciborium|serde_yaml|serde_cbor)::(from_|de::|deserialize)",
     ]),
     "raw-html": ("markup is written without escaping: can a user put text here, and is it sanitized with an allowlist?", [
         r"\|\s*safe\b", r"\bmark_safe\(", r"\bMarkup\(", r"autoescape\s+(false|off)", r"\bv-html\b",
@@ -48,6 +49,7 @@ KINDS = {
                    "the app's own origin, and is the path checked against the caller's access?", [
         r"\bFileResponse\(", r"\bRangedFileResponse\(", r"\bsend_file\(", r"\bsend_from_directory\(", r"\bStreamingResponse\(",
         r"Content-Disposition.*inline", r"\bres\.(sendFile|download)\(", r"\bhttp\.ServeFile\(", r"\bX-Accel-Redirect\b",
+        r"\bServe(Dir|File)::new\(", r"\bNamedFile::open", r"\bactix_files::Files\b", r"\bFileServer::from\(",
     ]),
     "exec": ("a command is started: which parts of it (arguments, options that begin with -, environment, the "
              "program itself) can a user, a repository or a stored value set, and does a shell read it?", [
@@ -55,14 +57,25 @@ KINDS = {
         r"\bshell\s*=\s*True\b", r"\bexec\.Command(Context)?\(", r"\bchild_process\b|\b(execSync|execFile|spawnSync)\(|(?<![:.\w])spawn\(\s*[\"'`\w]",  # not tokio::spawn or thread::spawn
         r"\bCommand::new\(", r"\bProcessBuilder\(|\bRuntime\.getRuntime\(\)\.exec\(",
     ]),
-    "unbounded-read": ("a body, stream or response is read whole: is its size limited before it is read?", [
+    "unbounded-read": ("a body, stream, response or WebSocket is read whole or without a size limit: is its size (and a "
+                       "socket's frame, message and buffer sizes, as on the other sockets) limited before it is read?", [
         r"\b(io|ioutil)\.ReadAll\(", r"\bjson\.NewDecoder\(\s*\w+\.Body\b", r"\.read_to_end\(|\.read_to_string\(",
         r"\bawait\s+\w+\.(body|read|json|text)\(\)", r"\b(response|resp|r)\.(content|text|json\(\))\b",
         r"\.arrayBuffer\(\)|\.blob\(\)", r"\bbody-parser\b|\bexpress\.(json|raw|text)\(",
+        r"\bto_bytes\([^)]*usize::MAX", r"\bDefaultBodyLimit::disable\(", r"\bhyper::body::to_bytes\(",
+        r"\.on_upgrade\(|\baccept(_hdr)?_async\(|\bupgrade_websocket\b",
     ]),
     "debug": ("a debug, profiling or diagnostic surface: who can reach it, and is it on by default?", [
         r"net/http/pprof|\bpprof\.", r"[\"'`]/debug/", r"\bactuator\b", r"\buse_debugger\b|\bDebuggedApplication\b",
         r"\bdebug_toolbar\b", r"\bgraphiql\b|\bintrospection\s*[:=]\s*(True|true)",
+    ]),
+    "elevated": ("the code raises its own authority or turns checks off (a root or system identity, sudo, permissions "
+                 "skipped): which callers reach it, and is what it returns or changes limited to what the caller may "
+                 "see or do?", [
+        r"\bAuth::(for_)?root\b", r"(?<![a-zA-Z])(as|for|with|run_as)_(root|system|superuser)\b", r"\bsudo\(",
+        r"(?<![a-zA-Z])(skip|bypass|disable|ignore|suppress|without)_?(perm|permission|authz|authorization|acl|access_check)s?\b",
+        r"(?<![a-zA-Z])(perm|permission|authz|acl|policy)s?_(skipped|bypassed|disabled|ignored|suppressed|off)\b",
+        r"\bSECURITY\s+DEFINER\b", r"\bpermission_classes\s*=\s*\[\s*\]|\bAllowAny\b|@PermitAll\b|\bskip_authorization\b",
     ]),
     "setting": ("a security setting and its default: is the protection on unless an operator turns it off?", [
         r"\b[A-Z0-9_]*(SSRF|ALLOW|BLOCK|VERIFY|PROTECT|SECURE|CSRF|CORS|DEBUG|SANDBOX|INSECURE|DISABLE|ENABLE|SIGNUP|"

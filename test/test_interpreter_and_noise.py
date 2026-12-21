@@ -177,6 +177,30 @@ class Sinks(unittest.TestCase):
         for absent in ("web/src/api.ts", "tests/", "docs/", "src/worker.rs", "conformance-tests/"):
             self.assertNotIn(absent, out.stdout)
 
+    def test_rust_server_places_and_raised_authority_are_listed(self):
+        import subprocess
+        import tempfile
+        root = Path(tempfile.mkdtemp())
+        files = {
+            "src/ws.rs": "fn route(ws: WebSocketUpgrade) -> Response {\n    ws.on_upgrade(move |socket| serve(socket))\n}\n",
+            "src/files.rs": "fn app() -> Router {\n    Router::new().nest_service(\"/f\", ServeDir::new(root))\n}\n",
+            "src/import.rs": "fn load(r: impl Read) {\n    let mut a = tar::Archive::new(r);\n}\n",
+            "src/body.rs": "async fn read(b: Body) {\n    let bytes = axum::body::to_bytes(b, usize::MAX).await;\n}\n",
+            "src/export.rs": "fn export(ds: &Ds) {\n    let opt = opt.with_auth(Arc::new(Auth::for_root(Role::Owner)));\n}\n",
+            "src/cascade.rs": "fn repair(e: &Exec) {\n    let f = e.with_permissions_skipped(true);\n}\n",
+            "app/admin.py": "def run(db):\n    with sudo(db):\n        purge()\n",
+            "src/plain.rs": "fn route(user: &User) {\n    if user.is_root() { deny(); }\n}\n",
+        }
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        out = subprocess.run([sys.executable, str(SCRIPTS / "sinks.py"), str(root)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        listed = {line.split()[0] for line in out.stdout.splitlines() if line.startswith("  ")}
+        self.assertEqual(listed, {"src/ws.rs:2", "src/files.rs:2", "src/import.rs:2", "src/body.rs:2",
+                                  "src/export.rs:2", "src/cascade.rs:2", "app/admin.py:2"})
+        self.assertIn("== elevated: 3 places", out.stdout)
+
 
 class ToolchainPython(unittest.TestCase):
     """Bandit parses with its venv's Python; a 3.12 venv could not read 3.14 syntax in ten files of one review."""

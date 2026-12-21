@@ -16,7 +16,8 @@ import re
 import subprocess
 
 PLACEHOLDER = re.compile(r"(?i)example|sample|dummy|placeholder|changeme|change_me|your[_-]|xxxx|fake|redacted|"
-                         r"todo|insert|replace|<[^>]*>|\*{4,}|^test|_test$|^demo|lorem|foobar")
+                         r"todo|insert|replace|<[^>]*>|\*{4,}|^test|_test$|^demo|lorem|foobar|"
+                         r"\buser(name)?:pass(word)?@")
 ENV_REFERENCE = re.compile(r"\$\{|\$[A-Z_]{3,}|process\.env|import\.meta\.env|os\.environ|getenv|env::var|"
                            r"System\.getenv|ENV\[|secrets\.|\{\{")
 TEST_PATH = re.compile(r"(?i)(^|/)(tests?|spec|__tests__|fixtures?|testdata|examples?|mocks?)(/|$)|(^|/)test_|_test\.|\.spec\.|\.test\.")
@@ -119,9 +120,13 @@ def main():
             lines = file_findings(repo, name)
             findings += lines or [{"id": name, "path": name, "line": 0, "empty": True}]
     else:
-        wanted = set(args.ids)
+        # IDs may come as one argument (zsh does not split an unquoted $ids) or separated by commas.
+        wanted = {name for arg in args.ids for name in re.split(r"[\s,]+", arg) if name}
         findings = [item for item in report["findings"]
                     if item["id"].startswith("SECRET-") and (not wanted or item["id"] in wanted)]
+        missing = wanted - {item["id"] for item in findings}
+        if missing:
+            parser.error(f"not SECRET- findings of this report: {' '.join(sorted(missing))}")
     print(json.dumps([probe(repo, finding, args.history) for finding in findings], indent=2))
 
 
