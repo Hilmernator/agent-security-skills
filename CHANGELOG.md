@@ -2,6 +2,12 @@
 
 What changed in each version, newest first, and what an existing installation must do about it.
 
+## Unreleased
+
+- The repository is a Claude Code plugin marketplace (`.claude-plugin/marketplace.json`): `/plugin marketplace add Hilmernator/agent-security-skills` and `/plugin install agent-security-skills@agent-security-skills` install every skill and the security gate. Nothing to do on an existing installation.
+- CI runs the package check, the Python tests and the security-audit validators on Linux and macOS with Python 3.10 and 3.14, on every pull request and push to `main`.
+- `SECURITY.md` says how to report a vulnerability privately and what is in scope; `CONTRIBUTING.md` says how to contribute. The README has a quick start and a table of requirements.
+
 ## 0.5.0
 
 local-security-review finds what it can at a fixed cost and hands what it cannot decide to the owner: a list of places to walk one by one (`sinks.py`), hunting subagents on the reviewer's own model, a gate that a walked place with no check has a finding or a named guard, and owner decisions instead of dropped findings. Measured on two applications of about 85,000 and 190,000 lines. **An existing installation:** run `security.py --setup` once; it rebuilds the scanner toolchain on Python 3.14 so Bandit parses current syntax.

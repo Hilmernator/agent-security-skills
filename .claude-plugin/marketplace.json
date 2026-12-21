@@ -1,0 +1,13 @@
+{
+  "name": "agent-security-skills",
+  "owner": {
+    "name": "Rasmus Hilmersson"
+  },
+  "description": "Security skills for coding agents: scanner-backed code review, gap analysis with evidence, bounded local DAST and a security gate.",
+  "plugins": [
+    {
+      "name": "agent-security-skills",
+      "source": "./"
+    }
+  ]
+}
