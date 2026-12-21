@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Only the workflow's actions. The scanner toolchain is pinned by hash in
+  # skills/local-security-review/assets/toolchain and updated by hand with its tests.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

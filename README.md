@@ -1,5 +1,9 @@
 # Agent security skills
 
+[![CI](https://github.com/Hilmernator/agent-security-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/Hilmernator/agent-security-skills/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Hilmernator/agent-security-skills)](https://github.com/Hilmernator/agent-security-skills/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Security skills for coding agents (Claude Code, Codex) that leave evidence behind instead of opinions. Each skill answers one question, says what it did not cover, and is measured blind against an application with a known answer key before a change is kept.
 
 | Skill | The question it answers | It leaves behind |
@@ -10,6 +14,23 @@ Security skills for coding agents (Claude Code, Codex) that leave evidence behin
 | [Security gate](#security-gate) | Can the agent quietly weaken the checks that judge it? | Nothing; it asks a person first |
 
 Also in the bundle, written by others: [Other security skills I use](#other-security-skills-i-use).
+
+## Quick start
+
+In Claude Code, add this repository as a plugin marketplace and install the plugin. You get all skills and the security gate:
+
+```text
+/plugin marketplace add Hilmernator/agent-security-skills
+/plugin install agent-security-skills@agent-security-skills
+```
+
+Then ask in your own words, in the repository you want checked:
+
+- "Review this repository for vulnerabilities." (local-security-review)
+- "Which security controls is this app missing?" (security-gap-analysis)
+- "The app runs on port 8000. Can one user read or change another user's data?" (local-dast)
+
+Before its first review, local-security-review runs its setup, which downloads its scanners and checks them against pinned hashes. local-dast needs the ZAP archive downloaded once. See [Requirements](#requirements) and [Install](#install) for Codex and manual installs.
 
 ## How I build these
 
@@ -61,9 +82,22 @@ Each skill makes its own findings first. They share two things only: before the 
 
 Not covered here: crawling, browser journeys and active scanning of a running application, container images, dependencies outside npm, PyPI and crates.io, cloud configuration that is not reachable over HTTP, and standards that are not bundled (CIS, PCI DSS, ISO 27001, SOC 2).
 
+## Requirements
+
+| Part | Needs |
+| --- | --- |
+| local-security-review | Python 3.10+, Node for ESLint, macOS or Linux; the scanners are downloaded at setup |
+| security-gap-analysis | Python 3.10+ |
+| local-dast | Python 3.10+, Java 17+ and the pinned ZAP 2.17.0 archive ([setup](skills/local-dast/references/setup.md)) |
+| Security gate | Python 3.9+, Claude Code with this repository installed as a plugin |
+| security-audit | Node for its validators |
+
 ## Install
 
-Copy the skill folders you want into your agent's skill directory (`~/.claude/skills/<name>` for Claude Code, `~/.agents/skills/<name>` for Codex), or enable the repository as a Claude Code plugin to get the security gate as well. Each skill is self-contained.
+- **Claude Code, everything:** the two `/plugin` commands in [Quick start](#quick-start). From a shell, `claude plugin marketplace add Hilmernator/agent-security-skills` and `claude plugin install agent-security-skills@agent-security-skills` do the same.
+- **Single skills:** copy the skill folders you want into your agent's skill directory: `~/.claude/skills/<name>` for Claude Code, `~/.agents/skills/<name>` for Codex. Each skill is self-contained. The security gate needs the plugin install.
+
+After an update, read [CHANGELOG.md](CHANGELOG.md): each version says what an existing installation must do.
 
 ## Verification
 
@@ -73,7 +107,11 @@ python3 -m unittest discover -s test -v
 node --test skills/security-audit/*.test.cjs
 ```
 
-Tests that need ZAP, Java, `openssl`, a scanner binary or the network skip themselves when it is missing and say so.
+Tests that need ZAP, Java, `openssl`, a scanner binary or the network skip themselves when it is missing and say so. [CI](.github/workflows/ci.yml) runs the same commands on Linux and macOS with Python 3.10 and 3.14.
+
+## Contributing and security
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## Sources and licence
 
